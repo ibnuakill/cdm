@@ -16,6 +16,20 @@ pub const ACCENT_AMBER: Color = Color::from_rgb(0.95, 0.68, 0.22);
 pub const ACCENT_RED: Color = Color::from_rgb(0.88, 0.32, 0.34);
 pub const BADGE_WEB: Color = Color::from_rgb(0.22, 0.65, 0.35);
 
+pub const BG_MENUBAR: Color = Color::from_rgb(0.098, 0.110, 0.129);
+
+pub fn menubar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_MENUBAR)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn toolbar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_TOOLBAR)),

@@ -31,6 +31,16 @@ pub fn main() -> iced::Result {
 
 const ICON_FONT: &str = "Material Icons";
 
+// Kolom tabel: dipakai header DAN row supaya sejajar.
+const COL_SRC: f32 = 56.0;
+const COL_SIZE: f32 = 92.0;
+const COL_STATUS: f32 = 116.0;
+const COL_ETA: f32 = 78.0;
+const COL_RATE: f32 = 96.0;
+const COL_ACT: f32 = 132.0;
+const ROW_PAD_X: u16 = 10;
+const ROW_SPACING: f32 = 8.0;
+
 fn icon(cp: &'static str, size: f32) -> iced::widget::Text<'static> {
     text(cp).size(size).font(iced::Font::with_name(ICON_FONT))
 }
@@ -437,6 +447,7 @@ impl CdmApp {
     // ─── View ─────────────────────────────────────────────────────────────────
 
     fn view(&self) -> Element<'_, Message> {
+        let menubar = self.view_menubar();
         let toolbar = self.view_toolbar();
         let add_bar = if self.show_add_bar { Some(self.view_add_bar()) } else { None };
         let error: Option<Element<'_, Message>> = self.error_banner.as_ref().map(|err| {
@@ -453,7 +464,7 @@ impl CdmApp {
 
         let content_area = row![sidebar, table].height(Length::Fill);
 
-        let mut root = column![toolbar];
+        let mut root = column![menubar, toolbar];
         if let Some(bar) = add_bar { root = root.push(bar); }
         if let Some(err) = error { root = root.push(err); }
         root = root.push(content_area).push(statusbar);
@@ -461,25 +472,43 @@ impl CdmApp {
         container(root).width(Length::Fill).height(Length::Fill).into()
     }
 
+    fn view_menubar(&self) -> Element<'_, Message> {
+        let item = |label: &'static str| -> Element<'_, Message> {
+            container(text(label).size(12).color(theme::TEXT_DIM))
+                .padding([4, 10])
+                .into()
+        };
+        container(
+            row![item("Tasks"), item("File"), item("Downloads"), item("View"), item("Help")]
+                .spacing(0)
+                .align_y(Alignment::Center),
+        )
+        .padding([2, 6])
+        .width(Length::Fill)
+        .style(theme::menubar_style)
+        .into()
+    }
+
     fn view_toolbar(&self) -> Element<'_, Message> {
         fn btn<'a>(ic: &'static str, label: &'a str, msg: Option<Message>) -> iced::widget::Button<'a, Message> {
             let mut b = button(
                 column![
-                    icon(ic, 20.0),
-                    text(label.to_string()).size(11),
+                    icon(ic, 19.0),
+                    text(label.to_string()).size(10),
                 ]
                 .align_x(Alignment::Center)
-                .spacing(2)
-                .width(Length::Fixed(72.0)),
+                .spacing(3)
+                .width(Length::Fill),
             )
-            .padding([6, 4])
+            .width(Length::Fixed(74.0))
+            .padding([7, 2])
             .style(theme::toolbar_btn_style(false));
             if let Some(m) = msg { b = b.on_press(m); }
             b
         }
 
         let sep = || container(horizontal_rule(1))
-            .height(Length::Fixed(36.0))
+            .height(Length::Fixed(34.0))
             .width(Length::Fixed(1.0))
             .style(|_theme: &Theme| container::Style {
                 background: Some(iced::Background::Color(theme::BORDER_SUBTLE)),
@@ -494,19 +523,26 @@ impl CdmApp {
             btn("\u{e047}", "Stop All", Some(Message::StopAll)),
             sep(),
             btn("\u{e872}", "Delete", None),
-            btn("\u{e16c}", "Delete Completed", Some(Message::ClearCompleted)),
+            btn("\u{e16c}", "Del Completed", Some(Message::ClearCompleted)),
             sep(),
-            column![
-                text("Speed Limit").size(10).color(theme::TEXT_DIM),
-                pick_list(&SpeedLimitOption::ALL[..], Some(self.speed_limit), Message::SelectSpeedLimit),
-            ].spacing(2),
+            container(
+                column![
+                    text("Speed Limit").size(9).color(theme::TEXT_DIM),
+                    pick_list(&SpeedLimitOption::ALL[..], Some(self.speed_limit), Message::SelectSpeedLimit)
+                        .text_size(11)
+                        .padding([3, 6]),
+                ]
+                .spacing(2)
+                .width(Length::Fixed(110.0)),
+            )
+            .padding([0, 6]),
         ]
-        .spacing(2)
+        .spacing(0)
         .align_y(Alignment::Center)
         .into();
 
         container(toolbar_items)
-            .padding([6, 10])
+            .padding([4, 8])
             .width(Length::Fill)
             .style(theme::toolbar_style)
             .into()
@@ -538,43 +574,72 @@ impl CdmApp {
 
     fn view_sidebar(&self) -> Element<'_, Message> {
         let all_count = self.count_in_sidebar(SidebarItem::Category(FileCategory::All));
-        let mut col = column![
-            text("Categories").size(11).color(theme::TEXT_DIM),
-        ]
-        .spacing(1)
-        .padding([8, 0]);
 
-        // File type categories
-        for cat in FileCategory::ALL {
+        let mut col = column![
+            container(
+                row![
+                    text("Categories").size(11).color(theme::TEXT_DIM),
+                    iced::widget::horizontal_space(),
+                    icon("\u{e5cf}", 14.0).color(theme::TEXT_DIM),
+                ]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([8, 10])
+            .width(Length::Fill),
+        ]
+        .spacing(1);
+
+        // Baris parent: All Downloads
+        let all_item = SidebarItem::Category(FileCategory::All);
+        col = col.push(
+            button(
+                row![
+                    icon("\u{e5cf}", 15.0).color(theme::TEXT_DIM),
+                    text(format!("All Downloads ({})", all_count)).size(13),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(theme::sidebar_item_style(self.selected == all_item))
+            .on_press(Message::SelectSidebar(all_item)),
+        );
+
+        // Anak-anak kategori (indent)
+        for cat in FileCategory::ALL.into_iter().skip(1) {
             let count = self.count_in_sidebar(SidebarItem::Category(cat));
             let item = SidebarItem::Category(cat);
-            let is_active = self.selected == item;
-            let (count, indent) = if cat == FileCategory::All {
-                (all_count, 0.0)
-            } else {
-                (count, 14.0)
-            };
-            let label: Element<'_, Message> = row![
-                iced::widget::horizontal_space().width(Length::Fixed(indent)),
-                icon(cat.icon(), 15.0),
-                text(format!("{} ({})", cat.label(), count)).size(13),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into();
-
             col = col.push(
-                button(label)
-                    .width(Length::Fill)
-                    .padding([5, 10])
-                    .style(theme::sidebar_item_style(is_active))
-                    .on_press(Message::SelectSidebar(item)),
+                button(
+                    row![
+                        iced::widget::horizontal_space().width(Length::Fixed(16.0)),
+                        icon(cat.icon(), 15.0),
+                        text(format!("{} ({})", cat.label(), count)).size(13),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(theme::sidebar_item_style(self.selected == item))
+                .on_press(Message::SelectSidebar(item)),
             );
         }
 
         // Status groups
-        col = col.push(text("").size(4));
-        col = col.push(text("Status").size(11).color(theme::TEXT_DIM));
+        col = col.push(
+            container(horizontal_rule(1))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(|_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(theme::BORDER_SUBTLE)),
+                    ..Default::default()
+                }),
+        );
         for (ic, label, group) in [
             ("\u{e03b}", "Unfinished", StatusGroup::Active),
             ("\u{e86c}", "Finished", StatusGroup::Finished),
@@ -582,25 +647,26 @@ impl CdmApp {
         ] {
             let count = self.count_in_sidebar(SidebarItem::Group(group));
             let item = SidebarItem::Group(group);
-            let is_active = self.selected == item;
-            let label: Element<'_, Message> = row![
-                icon(ic, 15.0),
-                text(format!("{label} ({count})")).size(13),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into();
             col = col.push(
-                button(label)
-                    .width(Length::Fill)
-                    .padding([5, 10])
-                    .style(theme::sidebar_item_style(is_active))
-                    .on_press(Message::SelectSidebar(item)),
+                button(
+                    row![
+                        icon("\u{e5cc}", 15.0).color(theme::TEXT_DIM),
+                        icon(ic, 15.0),
+                        text(format!("{label} ({count})")).size(13),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(theme::sidebar_item_style(self.selected == item))
+                .on_press(Message::SelectSidebar(item)),
             );
         }
 
-        container(scrollable(col))
-            .width(Length::Fixed(190.0))
+        container(scrollable(col).width(Length::Fill))
+            .width(Length::Fixed(200.0))
             .height(Length::Fill)
             .style(theme::sidebar_style)
             .into()
@@ -611,19 +677,21 @@ impl CdmApp {
             .filter(|i| self.selected.matches_task(&i.task))
             .collect();
 
-        // Table header
+        let hdr = |label: &'static str| text(label).size(11).color(theme::TEXT_DIM);
+
         let header = container(
             row![
-                text("Source").size(12).color(theme::TEXT_DIM).width(Length::Fixed(60.0)),
-                text("File Name").size(12).color(theme::TEXT_DIM).width(Length::FillPortion(4)),
-                text("Size").size(12).color(theme::TEXT_DIM).width(Length::Fixed(100.0)),
-                text("Status").size(12).color(theme::TEXT_DIM).width(Length::Fixed(110.0)),
-                text("Time Left").size(12).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
-                text("Transfer Rate").size(12).color(theme::TEXT_DIM).width(Length::Fixed(100.0)),
-                text("Actions").size(12).color(theme::TEXT_DIM).width(Length::Fixed(130.0)),
+                hdr("Source").width(Length::Fixed(COL_SRC)),
+                hdr("File Name").width(Length::Fill),
+                hdr("Size").width(Length::Fixed(COL_SIZE)),
+                hdr("Status").width(Length::Fixed(COL_STATUS)),
+                hdr("Time Left").width(Length::Fixed(COL_ETA)),
+                hdr("Transfer Rate").width(Length::Fixed(COL_RATE)),
+                hdr("Actions").width(Length::Fixed(COL_ACT)),
             ]
-            .spacing(8)
-            .padding([6, 10])
+            .spacing(ROW_SPACING)
+            .padding([7, ROW_PAD_X])
+            .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .style(theme::header_row_style);
@@ -667,20 +735,24 @@ impl CdmApp {
 
         // Source badge
         let source_badge: Element<'_, Message> = container(
-            text("Web").size(11).color(iced::Color::WHITE),
+            text("Web").size(10).color(iced::Color::WHITE),
         )
         .padding([2, 6])
         .style(theme::badge_style(theme::BADGE_WEB))
         .into();
 
+        let source_cell: Element<'_, Message> = container(source_badge)
+            .width(Length::Fixed(COL_SRC))
+            .into();
+
         // Status pill + progress bar inline
-        let (status_str, status_color) = match &task.status {
-            DownloadStatus::Queued => ("Queued", theme::TEXT_DIM),
-            DownloadStatus::Probing => ("Connecting", theme::ACCENT_BLUE),
-            DownloadStatus::Downloading => ("Downloading", theme::ACCENT_BLUE),
-            DownloadStatus::Paused => ("Paused", theme::ACCENT_AMBER),
-            DownloadStatus::Completed => ("Complete", theme::ACCENT_GREEN),
-            DownloadStatus::Failed(_) => ("Failed", theme::ACCENT_RED),
+        let (status_str, status_color, status_ic) = match &task.status {
+            DownloadStatus::Queued => ("Queued", theme::TEXT_DIM, "\u{e8b5}"),
+            DownloadStatus::Probing => ("Connecting", theme::ACCENT_BLUE, "\u{e037}"),
+            DownloadStatus::Downloading => ("Downloading", theme::ACCENT_BLUE, "\u{e037}"),
+            DownloadStatus::Paused => ("Paused", theme::ACCENT_AMBER, "\u{e034}"),
+            DownloadStatus::Completed => ("Complete", theme::ACCENT_GREEN, "\u{e86c}"),
+            DownloadStatus::Failed(_) => ("Failed", theme::ACCENT_RED, "\u{e5cd}"),
         };
 
         let progress = match task.total_bytes {
@@ -692,14 +764,21 @@ impl CdmApp {
             column![
                 text(format!("{status_str} {:.0}%", progress * 100.0)).size(11).color(status_color),
                 progress_bar(0.0..=1.0, progress)
-                    .height(5)
+                    .height(4)
                     .style(theme::progress_bar_style(status_color)),
             ]
             .spacing(3)
-            .width(Length::Fixed(110.0))
+            .width(Length::Fixed(COL_STATUS))
             .into()
         } else {
-            text(status_str).size(12).color(status_color).width(Length::Fixed(110.0)).into()
+            row![
+                icon(status_ic, 13.0).color(status_color),
+                text(status_str).size(12).color(status_color),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(COL_STATUS))
+            .into()
         };
 
         // Size
@@ -721,59 +800,71 @@ impl CdmApp {
         };
 
         // Action buttons
+        let small = |ic: &'static str, msg: Message| -> Element<'_, Message> {
+            button(icon(ic, 14.0))
+                .padding([3, 6])
+                .style(theme::toolbar_btn_style(false))
+                .on_press(msg)
+                .into()
+        };
+
         let actions: Element<'_, Message> = match task.status {
             DownloadStatus::Downloading | DownloadStatus::Probing => {
                 row![
-                    button(text("Pause").size(11)).padding([3, 8]).on_press(Message::Pause(task.id)),
-                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                    small("\u{e034}", Message::Pause(task.id)),
+                    small("\u{e872}", Message::Remove(task.id)),
                 ]
-                .spacing(4)
-                .width(Length::Fixed(130.0))
+                .spacing(2)
+                .width(Length::Fixed(COL_ACT))
                 .into()
             }
             DownloadStatus::Paused | DownloadStatus::Failed(_) => {
                 row![
-                    button(text("Resume").size(11)).padding([3, 8]).on_press(Message::Resume(task.id)),
-                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                    small("\u{e037}", Message::Resume(task.id)),
+                    small("\u{e872}", Message::Remove(task.id)),
                 ]
-                .spacing(4)
-                .width(Length::Fixed(130.0))
+                .spacing(2)
+                .width(Length::Fixed(COL_ACT))
                 .into()
             }
             DownloadStatus::Completed => {
                 row![
-                    button(
-                        row![icon("\u{e2c8}", 14.0), text("Buka").size(11)]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                    )
-                        .padding([3, 8])
-                        .on_press(Message::OpenFolder(task.destination.clone())),
-                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                    small("\u{e2c8}", Message::OpenFolder(task.destination.clone())),
+                    small("\u{e872}", Message::Remove(task.id)),
                 ]
-                .spacing(4)
-                .width(Length::Fixed(130.0))
+                .spacing(2)
+                .width(Length::Fixed(COL_ACT))
                 .into()
             }
             _ => iced::widget::horizontal_space().into(),
         };
 
+        let file_icon = match &task.status {
+            DownloadStatus::Completed => "\u{e86c}",
+            _ => "\u{e24d}",
+        };
+
         let row_content = row![
-            source_badge,
-            column![
-                text(truncate_text(&task.filename, 55)).size(13),
-                text(truncate_text(&task.url, 70)).size(10).color(theme::TEXT_DIM),
+            source_cell,
+            row![
+                icon(file_icon, 15.0).color(theme::TEXT_DIM),
+                column![
+                    text(truncate_text(&task.filename, 55)).size(13),
+                    text(truncate_text(&task.url, 70)).size(10).color(theme::TEXT_DIM),
+                ]
+                .spacing(1),
             ]
-            .spacing(1)
-            .width(Length::FillPortion(4)),
-            text(size_text).size(12).width(Length::Fixed(100.0)),
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            text(size_text).size(12).width(Length::Fixed(COL_SIZE)),
             status_cell,
-            text(eta).size(12).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
-            text(rate).size(12).width(Length::Fixed(100.0)),
+            text(eta).size(12).color(theme::TEXT_DIM).width(Length::Fixed(COL_ETA)),
+            text(rate).size(12).width(Length::Fixed(COL_RATE)),
             actions,
         ]
-        .spacing(8)
-        .padding([7, 10])
+        .spacing(ROW_SPACING)
+        .padding([7, ROW_PAD_X])
         .align_y(Alignment::Center);
 
         container(row_content)
