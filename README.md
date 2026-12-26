@@ -18,24 +18,61 @@ Pastikan Rust toolchain (`rustup`, `cargo`) sudah terpasang:
 cargo run -p cdm-app
 ```
 
-## Memasang Ekstensi Browser (Chrome / Edge)
+## Install dari Awal (Windows)
 
-1. Build native messaging host:
+### 1. Prasyarat
+
+- Rust toolchain: https://rustup.rs (cek: `cargo --version`)
+- Chrome atau Edge
+- Windows 10/11 (butuh DirectX 11 untuk render iced; sudah ada di Windows modern)
+
+### 2. Ambil kode & build
 
 ```bash
-cargo build --release -p cdm-nmhost
+git clone https://github.com/ibnuakill/cdm.git
+cd cdm
+git checkout develop
+cargo build --release --workspace
 ```
 
-2. Daftarkan host (ID ekstensi sudah dipatok di `extension/manifest.json` lewat field `key`):
+Hasil build ada di `target/release/`:
+- `cdm-app.exe` — aplikasi desktop
+- `cdm-nmhost.exe` — jembatan ke browser
+
+### 3. Daftarkan native messaging host (sekali saja)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/register-nmhost.ps1 -ExtensionId indeoonbkjgpdedijmjfbkcakbjdmiib
 ```
 
-3. Buka `chrome://extensions` (atau `edge://extensions`), aktifkan **Developer mode**, klik **Load unpacked**, pilih folder `extension/`.
+Ini menulis manifest `scripts/com.cdm.nmhost.generated.json` dan menambah registry key di Chrome + Edge.
 
-4. Jalankan aplikasi desktop (`target/release/cdm-app.exe`), lalu klik ikon ekstensi untuk cek status koneksi.
+### 4. Pasang ekstensi
 
-Semua unduhan browser akan dibatalkan dan dialihkan ke CDM.
+1. Buka `chrome://extensions` (atau `edge://extensions`)
+2. Aktifkan **Developer mode** (pojok kanan atas)
+3. Klik **Load unpacked**, pilih folder `extension/` di dalam repo
+4. Pastikan ID ekstensi yang muncul = `indeoonbkjgpdedijmjfbkcakbjdmiib`
 
-Catatan: jalankan ulang langkah 2 kalau `cdm-nmhost.exe` dipindahkan (path absolut tercatat di manifest).
+### 5. Jalankan
+
+```bash
+./target/release/cdm-app.exe
+```
+
+Lalu klik ikon ekstensi di browser → status harus "Terhubung ke aplikasi desktop CDM".
+
+## Cara Pakai
+
+- **Add URL** di toolbar → tempel URL, pilih folder simpan, klik `+ Download`.
+- **Dari browser**: klik link/file seperti biasa, unduhan dibatalkan browser dan diteruskan ke CDM.
+- **Pause / Resume**: tombol di kolom Actions tiap baris (ikon pause/play) atau toolbar.
+- **Stop All**: hentikan semua unduhan aktif (bisa di-resume nanti).
+- **Delete / Del Completed**: hapus satu item atau bersihkan yang sudah selesai.
+- **Sidebar**: filter per kategori (Compressed/Documents/Music/Programs/Video) atau per status (Unfinished/Finished/Queues).
+- **Speed Limit**: dropdown di toolbar, batasi kecepatan global.
+- **Menu bar**: Tasks / File / Downloads / View / Help — dropdown aksi + About.
+
+Progres disimpan di `tasks.json` (lokasi default via `cdm_core::store::default_state_path`), jadi unduhan bisa dilanjutkan setelah app ditutup dan dibuka lagi.
+
+Catatan: jalankan ulang langkah 3 kalau `cdm-nmhost.exe` dipindahkan (path absolut tercatat di manifest).
