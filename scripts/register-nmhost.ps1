@@ -24,7 +24,8 @@ $manifest = @{
 
 $regPaths = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.cdm.nmhost",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.cdm.nmhost"
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.cdm.nmhost",
+    "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.cdm.nmhost"
 )
 
 foreach ($regPath in $regPaths) {

@@ -23,7 +23,7 @@ cargo run -p cdm-app
 ### 1. Prasyarat
 
 - Rust toolchain: https://rustup.rs (cek: `cargo --version`)
-- Chrome atau Edge
+- Chrome, Edge, atau Brave
 - Windows 10/11 (butuh DirectX 11 untuk render iced; sudah ada di Windows modern)
 
 ### 2. Ambil kode & build
@@ -45,11 +45,11 @@ Hasil build ada di `target/release/`:
 powershell -ExecutionPolicy Bypass -File scripts/register-nmhost.ps1 -ExtensionId indeoonbkjgpdedijmjfbkcakbjdmiib
 ```
 
-Ini menulis manifest `scripts/com.cdm.nmhost.generated.json` dan menambah registry key di Chrome + Edge.
+Ini menulis manifest `scripts/com.cdm.nmhost.generated.json` dan menambah registry key di Chrome, Edge, dan Brave (HKCU, tidak butuh admin).
 
 ### 4. Pasang ekstensi
 
-1. Buka `chrome://extensions` (atau `edge://extensions`)
+1. Buka `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`)
 2. Aktifkan **Developer mode** (pojok kanan atas)
 3. Klik **Load unpacked**, pilih folder `extension/` di dalam repo
 4. Pastikan ID ekstensi yang muncul = `indeoonbkjgpdedijmjfbkcakbjdmiib`
