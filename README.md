@@ -73,6 +73,8 @@ Lalu klik ikon ekstensi di browser → status harus "Terhubung ke aplikasi deskt
 - **Speed Limit**: dropdown di toolbar, batasi kecepatan global.
 - **Menu bar**: Tasks / File / Downloads / View / Help — dropdown aksi + About.
 
+Folder simpan terakhir disimpan di `config.json` (satu folder dengan `tasks.json`, di `%APPDATA%\cdm\`) dan dipakai lagi saat app dibuka.
+
 Progres disimpan di `tasks.json` (lokasi default via `cdm_core::store::default_state_path`), jadi unduhan bisa dilanjutkan setelah app ditutup dan dibuka lagi.
 
 Catatan: jalankan ulang langkah 3 kalau `cdm-nmhost.exe` dipindahkan (path absolut tercatat di manifest).

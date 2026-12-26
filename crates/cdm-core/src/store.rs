@@ -13,6 +13,37 @@ pub fn default_state_path() -> PathBuf {
     base.join("cdm").join("tasks.json")
 }
 
+pub fn config_path() -> PathBuf {
+    default_state_path()
+        .parent()
+        .map(|p| p.join("config.json"))
+        .unwrap_or_else(|| PathBuf::from("config.json"))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub save_dir: Option<String>,
+}
+
+pub fn load_config_sync() -> AppConfig {
+    let path = config_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return AppConfig::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_config_sync(cfg: &AppConfig) {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
 pub async fn load_tasks(path: &Path) -> Result<Vec<DownloadTask>, DownloadError> {
     if !path.exists() {
         return Ok(Vec::new());

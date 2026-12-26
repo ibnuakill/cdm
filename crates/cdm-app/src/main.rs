@@ -2,7 +2,7 @@
 mod ipc;
 mod theme;
 
-use cdm_core::store::{default_state_path, load_tasks, save_tasks};
+use cdm_core::store::{default_state_path, load_config_sync, load_tasks, save_config_sync, save_tasks, AppConfig};
 use cdm_core::{DownloadEvent, DownloadManager, DownloadStatus, DownloadTask, EngineConfig};
 use cdm_ipc::AddDownloadRequest;
 use format::{
@@ -241,7 +241,10 @@ impl CdmApp {
                 selected: SidebarItem::Category(FileCategory::All),
                 speed_limit: SpeedLimitOption::Unlimited,
                 url_input: String::new(),
-                save_dir_input: default_download_dir(),
+                save_dir_input: load_config_sync()
+                    .save_dir
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(default_download_dir),
                 show_add_bar: false,
                 error_banner: None,
                 open_menu: None,
@@ -335,7 +338,11 @@ impl CdmApp {
                 Task::none()
             }
             Message::UrlChanged(v) => { self.url_input = v; Task::none() }
-            Message::SaveDirChanged(v) => { self.save_dir_input = v; Task::none() }
+            Message::SaveDirChanged(v) => {
+                self.save_dir_input = v;
+                save_config_sync(&AppConfig { save_dir: Some(self.save_dir_input.clone()) });
+                Task::none()
+            }
             Message::ToggleAddBar => { self.show_add_bar = !self.show_add_bar; Task::none() }
             Message::SelectSidebar(item) => { self.selected = item; Task::none() }
             Message::SelectSpeedLimit(limit) => {
