@@ -2,11 +2,14 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExtensionId,
 
-    [string]$ExePath = (Join-Path $PSScriptRoot "..\target\release\cdm-nmhost.exe")
+    [string]$ExePath
 )
 
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $ExePath) { $ExePath = Join-Path $scriptDir "..\target\release\cdm-nmhost.exe" }
+
 $resolvedExe = (Resolve-Path $ExePath -ErrorAction Stop).Path
-$manifestPath = Join-Path $PSScriptRoot "com.cdm.nmhost.generated.json"
+$manifestPath = Join-Path $scriptDir "com.cdm.nmhost.generated.json"
 
 $manifest = @{
     name            = "com.cdm.nmhost"
@@ -16,7 +19,8 @@ $manifest = @{
     allowed_origins = @("chrome-extension://$ExtensionId/")
 } | ConvertTo-Json -Depth 4
 
-Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
+# UTF8 tanpa BOM: Chrome gagal parse manifest yang diawali BOM.
+[System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
 $regPaths = @(
     "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.cdm.nmhost",
