@@ -30,6 +30,8 @@ pub fn main() -> iced::Result {
 }
 
 const ICON_FONT: &str = "Material Icons";
+const MENU_W: f32 = 84.0;
+const MENUBAR_PAD_X: u16 = 6;
 
 // Kolom tabel: dipakai header DAN row supaya sejajar.
 const COL_SRC: f32 = 56.0;
@@ -190,6 +192,17 @@ struct CdmApp {
     save_dir_input: String,
     show_add_bar: bool,
     error_banner: Option<String>,
+    open_menu: Option<MenuKind>,
+    show_about: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    Tasks,
+    File,
+    Downloads,
+    View,
+    Help,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +223,10 @@ enum Message {
     SelectSpeedLimit(SpeedLimitOption),
     EngineEvent(DownloadEvent),
     ActionFailed(String),
+    ToggleMenu(MenuKind),
+    ToggleAbout,
+    Reload,
+    Exit,
 }
 
 impl CdmApp {
@@ -227,6 +244,8 @@ impl CdmApp {
                 save_dir_input: default_download_dir(),
                 show_add_bar: false,
                 error_banner: None,
+                open_menu: None,
+                show_about: false,
             },
             Task::perform(
                 async move { load_tasks(&load_path).await.unwrap_or_default() },
@@ -294,7 +313,23 @@ impl CdmApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if !matches!(message, Message::ToggleMenu(_)) {
+            self.open_menu = None;
+        }
         match message {
+            Message::ToggleMenu(kind) => {
+                self.open_menu = if self.open_menu == Some(kind) { None } else { Some(kind) };
+                Task::none()
+            }
+            Message::ToggleAbout => { self.show_about = !self.show_about; Task::none() }
+            Message::Reload => {
+                let path = self.state_path.clone();
+                Task::perform(
+                    async move { load_tasks(&path).await.unwrap_or_default() },
+                    Message::TasksLoaded,
+                )
+            }
+            Message::Exit => iced::exit(),
             Message::TasksLoaded(loaded) => {
                 self.tasks = loaded.into_iter().map(|task| DownloadItem { task, speed_bps: 0 }).collect();
                 Task::none()
@@ -469,24 +504,162 @@ impl CdmApp {
         if let Some(err) = error { root = root.push(err); }
         root = root.push(content_area).push(statusbar);
 
-        container(root).width(Length::Fill).height(Length::Fill).into()
+        let base: Element<'_, Message> = container(root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        if let Some(dropdown) = self.view_menu_dropdown() {
+            let with_dd: Element<'_, Message> = iced::widget::stack![base, dropdown].into();
+            if self.show_about {
+                iced::widget::stack![with_dd, self.view_about_modal()].into()
+            } else {
+                with_dd
+            }
+        } else if self.show_about {
+            iced::widget::stack![base, self.view_about_modal()].into()
+        } else {
+            base
+        }
     }
 
     fn view_menubar(&self) -> Element<'_, Message> {
-        let item = |label: &'static str| -> Element<'_, Message> {
-            container(text(label).size(12).color(theme::TEXT_DIM))
-                .padding([4, 10])
-                .into()
+        let menus: [(MenuKind, &'static str); 5] = [
+            (MenuKind::Tasks, "Tasks"),
+            (MenuKind::File, "File"),
+            (MenuKind::Downloads, "Downloads"),
+            (MenuKind::View, "View"),
+            (MenuKind::Help, "Help"),
+        ];
+
+        let mut bar = row![].spacing(0).align_y(Alignment::Center);
+        for (kind, label) in menus {
+            let active = self.open_menu == Some(kind);
+            bar = bar.push(
+                button(
+                    container(text(label).size(12).color(if active {
+                        iced::Color::WHITE
+                    } else {
+                        theme::TEXT_DIM
+                    }))
+                    .padding([3, 0])
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(MENU_W))
+                .style(theme::menubar_btn_style(active))
+                .on_press(Message::ToggleMenu(kind)),
+            );
+        }
+
+        container(bar)
+            .padding([2, MENUBAR_PAD_X])
+            .width(Length::Fill)
+            .style(theme::menubar_style)
+            .into()
+    }
+
+    fn view_menu_dropdown(&self) -> Option<Element<'_, Message>> {
+        let open = self.open_menu?;
+        let idx = match open {
+            MenuKind::Tasks => 0.0,
+            MenuKind::File => 1.0,
+            MenuKind::Downloads => 2.0,
+            MenuKind::View => 3.0,
+            MenuKind::Help => 4.0,
         };
-        container(
-            row![item("Tasks"), item("File"), item("Downloads"), item("View"), item("Help")]
-                .spacing(0)
-                .align_y(Alignment::Center),
+        let offset = MENUBAR_PAD_X as f32 + idx * MENU_W;
+
+        let items: Vec<(&'static str, Message)> = match open {
+            MenuKind::Tasks => vec![
+                ("Add URL", Message::ToggleAddBar),
+                ("Stop All", Message::StopAll),
+                ("Delete Completed", Message::ClearCompleted),
+            ],
+            MenuKind::File => vec![
+                ("Open Download Folder", Message::OpenFolder(PathBuf::from(self.save_dir_input.clone()))),
+                ("Exit", Message::Exit),
+            ],
+            MenuKind::Downloads => vec![
+                ("Stop All", Message::StopAll),
+                ("Delete Completed", Message::ClearCompleted),
+            ],
+            MenuKind::View => vec![
+                ("Reload List", Message::Reload),
+                ("Toggle Add Bar", Message::ToggleAddBar),
+            ],
+            MenuKind::Help => vec![("About CDM", Message::ToggleAbout)],
+        };
+
+        let mut panel = column![].spacing(0).width(Length::Fill);
+        for (label, msg) in items {
+            panel = panel.push(
+                button(
+                    container(text(label).size(12).color(iced::Color::WHITE))
+                        .padding([5, 10])
+                        .width(Length::Fill),
+                )
+                .padding(0)
+                .width(Length::Fill)
+                .style(theme::menu_item_style())
+                .on_press(msg),
+            );
+        }
+
+        Some(
+            container(
+                container(panel)
+                    .width(Length::Fixed(200.0))
+                    .padding([4, 0])
+                    .style(theme::menu_panel_style()),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .padding(iced::Padding { top: 26.0, right: 0.0, bottom: 0.0, left: offset })
+            .into(),
         )
-        .padding([2, 6])
-        .width(Length::Fill)
-        .style(theme::menubar_style)
-        .into()
+    }
+
+    fn view_about_modal(&self) -> Element<'_, Message> {
+        let card: Element<'_, Message> = container(
+            column![
+                row![
+                    icon("\u{f090}", 22.0).color(theme::ACCENT_BLUE),
+                    text("Central Download Manager").size(16),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Versi 0.1.0").size(12).color(theme::TEXT_DIM),
+                horizontal_rule(1),
+                text("Download manager ringan dengan multi-koneksi, resume, dan antrean.")
+                    .size(12)
+                    .color(theme::TEXT_DIM),
+                text("Rust + iced 0.13  \u{2022}  Tokio  \u{2022}  Reqwest").size(12).color(theme::TEXT_DIM),
+                row![
+                    iced::widget::horizontal_space(),
+                    button(text("Tutup").size(12))
+                        .padding([5, 16])
+                        .on_press(Message::ToggleAbout),
+                ],
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .padding(16)
+        .width(Length::Fixed(380.0))
+        .style(theme::modal_style())
+        .into();
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::dim_backdrop())
+            .into()
     }
 
     fn view_toolbar(&self) -> Element<'_, Message> {

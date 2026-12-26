@@ -155,3 +155,78 @@ pub fn error_style(_theme: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+pub fn menubar_btn_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status| {
+        let bg = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+        } else if matches!(status, button::Status::Hovered) {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border { radius: 3.0.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn menu_item_style() -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status| {
+        let bg = if matches!(status, button::Status::Hovered) {
+            Color { a: 0.35, ..ACCENT_BLUE }
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border { radius: 0.0.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn menu_panel_style() -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.16, 0.175, 0.205))),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 8.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn modal_style() -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.16, 0.175, 0.205))),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn dim_backdrop() -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
+        ..Default::default()
+    }
+}
