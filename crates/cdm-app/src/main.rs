@@ -1,0 +1,810 @@
+﻿mod format;
+mod ipc;
+mod theme;
+
+use cdm_core::store::{default_state_path, load_tasks, save_tasks};
+use cdm_core::{DownloadEvent, DownloadManager, DownloadStatus, DownloadTask, EngineConfig};
+use cdm_ipc::AddDownloadRequest;
+use format::{
+    default_download_dir, format_bytes, format_eta, format_speed, infer_filename_from_url,
+    sanitize_filename, truncate_text,
+};
+use iced::futures::channel::mpsc;
+use iced::futures::SinkExt;
+use iced::widget::{
+    button, column, container, horizontal_rule, pick_list, progress_bar, row, scrollable,
+    text, text_input,
+};
+use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use std::path::PathBuf;
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub fn main() -> iced::Result {
+    iced::application("Central Download Manager", CdmApp::update, CdmApp::view)
+        .theme(|_| Theme::TokyoNight)
+        .font(include_bytes!("../assets/MaterialIcons-Regular.ttf").as_slice())
+        .window_size((1050.0, 640.0))
+        .subscription(CdmApp::subscription)
+        .run_with(CdmApp::new)
+}
+
+const ICON_FONT: &str = "Material Icons";
+
+fn icon(cp: &'static str, size: f32) -> iced::widget::Text<'static> {
+    text(cp).size(size).font(iced::Font::with_name(ICON_FONT))
+}
+
+// ─── File Categories ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileCategory {
+    All,
+    Compressed,
+    Documents,
+    Music,
+    Programs,
+    Video,
+    Other,
+}
+
+impl FileCategory {
+    const ALL: [Self; 7] = [
+        Self::All, Self::Compressed, Self::Documents,
+        Self::Music, Self::Programs, Self::Video, Self::Other,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Downloads",
+            Self::Compressed => "Compressed",
+            Self::Documents => "Documents",
+            Self::Music => "Music",
+            Self::Programs => "Programs",
+            Self::Video => "Video",
+            Self::Other => "Other",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::All => "\u{e2c8}",
+            Self::Compressed => "\u{eb2c}",
+            Self::Documents => "\u{e873}",
+            Self::Music => "\u{e405}",
+            Self::Programs => "\u{e8b8}",
+            Self::Video => "\u{e02c}",
+            Self::Other => "\u{e2bc}",
+        }
+    }
+
+    fn matches(self, filename: &str) -> bool {
+        let ext = filename.rsplit('.').next().unwrap_or("").to_lowercase();
+        match self {
+            Self::All => true,
+            Self::Compressed => matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2"),
+            Self::Documents => matches!(ext.as_str(), "pdf" | "doc" | "docx" | "txt" | "xls" | "xlsx" | "ppt"),
+            Self::Music => matches!(ext.as_str(), "mp3" | "flac" | "aac" | "ogg" | "wav" | "m4a"),
+            Self::Programs => matches!(ext.as_str(), "exe" | "msi" | "apk" | "deb" | "rpm" | "dmg"),
+            Self::Video => matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "ts"),
+            Self::Other => !Self::Compressed.matches(filename)
+                && !Self::Documents.matches(filename)
+                && !Self::Music.matches(filename)
+                && !Self::Programs.matches(filename)
+                && !Self::Video.matches(filename),
+        }
+    }
+}
+
+// ─── Status Filter (tree section) ────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusGroup {
+    Active,
+    Finished,
+    Queues,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarItem {
+    Category(FileCategory),
+    Group(StatusGroup),
+}
+
+impl SidebarItem {
+    fn matches_task(&self, task: &DownloadTask) -> bool {
+        match self {
+            SidebarItem::Category(cat) => cat.matches(&task.filename),
+            SidebarItem::Group(StatusGroup::Active) => matches!(
+                task.status,
+                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Paused | DownloadStatus::Queued
+            ),
+            SidebarItem::Group(StatusGroup::Finished) => {
+                matches!(task.status, DownloadStatus::Completed)
+            }
+            SidebarItem::Group(StatusGroup::Queues) => {
+                matches!(task.status, DownloadStatus::Queued)
+            }
+        }
+    }
+}
+
+// ─── Speed Limit ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeedLimitOption {
+    Unlimited,
+    Kb512,
+    Mb1,
+    Mb5,
+}
+
+impl SpeedLimitOption {
+    const ALL: [Self; 4] = [Self::Unlimited, Self::Kb512, Self::Mb1, Self::Mb5];
+    fn as_bps(self) -> Option<u64> {
+        match self {
+            Self::Unlimited => None,
+            Self::Kb512 => Some(512 * 1024),
+            Self::Mb1 => Some(1024 * 1024),
+            Self::Mb5 => Some(5 * 1024 * 1024),
+        }
+    }
+}
+
+impl std::fmt::Display for SpeedLimitOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unlimited => write!(f, "Unlimited"),
+            Self::Kb512 => write!(f, "512 KB/s"),
+            Self::Mb1 => write!(f, "1 MB/s"),
+            Self::Mb5 => write!(f, "5 MB/s"),
+        }
+    }
+}
+
+// ─── App State ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct DownloadItem {
+    task: DownloadTask,
+    speed_bps: u64,
+}
+
+struct CdmApp {
+    manager: Arc<DownloadManager>,
+    state_path: PathBuf,
+    tasks: Vec<DownloadItem>,
+    selected: SidebarItem,
+    speed_limit: SpeedLimitOption,
+    url_input: String,
+    save_dir_input: String,
+    show_add_bar: bool,
+    error_banner: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    TasksLoaded(Vec<DownloadTask>),
+    UrlChanged(String),
+    SaveDirChanged(String),
+    ToggleAddBar,
+    AddDownload,
+    IpcAddDownload(AddDownloadRequest),
+    Pause(Uuid),
+    Resume(Uuid),
+    Remove(Uuid),
+    StopAll,
+    ClearCompleted,
+    OpenFolder(PathBuf),
+    SelectSidebar(SidebarItem),
+    SelectSpeedLimit(SpeedLimitOption),
+    EngineEvent(DownloadEvent),
+    ActionFailed(String),
+}
+
+impl CdmApp {
+    fn new() -> (Self, Task<Message>) {
+        let state_path = default_state_path();
+        let load_path = state_path.clone();
+        (
+            Self {
+                manager: Arc::new(DownloadManager::new(EngineConfig::default())),
+                state_path,
+                tasks: Vec::new(),
+                selected: SidebarItem::Category(FileCategory::All),
+                speed_limit: SpeedLimitOption::Unlimited,
+                url_input: String::new(),
+                save_dir_input: default_download_dir(),
+                show_add_bar: false,
+                error_banner: None,
+            },
+            Task::perform(
+                async move { load_tasks(&load_path).await.unwrap_or_default() },
+                Message::TasksLoaded,
+            ),
+        )
+    }
+
+    fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
+        let filename = custom_filename
+            .map(|f| sanitize_filename(&f))
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| infer_filename_from_url(&url));
+        let dest = PathBuf::from(self.save_dir_input.trim()).join(&filename);
+        let task = DownloadTask::new(url, filename, dest);
+
+        self.tasks.insert(0, DownloadItem { task: task.clone(), speed_bps: 0 });
+
+        let manager = Arc::clone(&self.manager);
+        let start = Task::perform(
+            async move { manager.start(task).await.map_err(|e| e.to_string()) },
+            |res| match res {
+                Ok(()) => Message::ActionFailed(String::new()),
+                Err(err) => Message::ActionFailed(err),
+            },
+        );
+        Task::batch([start, self.persist_tasks()])
+    }
+
+    fn persist_tasks(&self) -> Task<Message> {
+        let path = self.state_path.clone();
+        let snapshot: Vec<DownloadTask> = self.tasks.iter().map(|i| i.task.clone()).collect();
+        Task::perform(
+            async move { save_tasks(&path, &snapshot).await.map_err(|e| e.to_string()) },
+            |res| match res {
+                Ok(()) => Message::ActionFailed(String::new()),
+                Err(err) => Message::ActionFailed(err),
+            },
+        )
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let manager = Arc::clone(&self.manager);
+        let engine_sub = Subscription::run_with_id(
+            "cdm-engine-events",
+            iced::stream::channel(128, move |mut output| async move {
+                let mut rx = manager.subscribe();
+                while let Ok(event) = rx.recv().await {
+                    if output.send(Message::EngineEvent(event)).await.is_err() { break; }
+                }
+            }),
+        );
+        let ipc_sub = Subscription::run_with_id(
+            "cdm-ipc-server",
+            iced::stream::channel(32, |mut output| async move {
+                let (tx, mut rx) = mpsc::channel(32);
+                tokio::spawn(ipc::run_ipc_server(tx));
+                use iced::futures::StreamExt;
+                while let Some(req) = rx.next().await {
+                    if output.send(Message::IpcAddDownload(req)).await.is_err() { break; }
+                }
+            }),
+        );
+        Subscription::batch([engine_sub, ipc_sub])
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TasksLoaded(loaded) => {
+                self.tasks = loaded.into_iter().map(|task| DownloadItem { task, speed_bps: 0 }).collect();
+                Task::none()
+            }
+            Message::UrlChanged(v) => { self.url_input = v; Task::none() }
+            Message::SaveDirChanged(v) => { self.save_dir_input = v; Task::none() }
+            Message::ToggleAddBar => { self.show_add_bar = !self.show_add_bar; Task::none() }
+            Message::SelectSidebar(item) => { self.selected = item; Task::none() }
+            Message::SelectSpeedLimit(limit) => {
+                self.speed_limit = limit;
+                self.manager.set_speed_limit(limit.as_bps());
+                Task::none()
+            }
+            Message::AddDownload => {
+                let url = self.url_input.trim().to_string();
+                if url.is_empty() {
+                    self.error_banner = Some("URL tidak boleh kosong.".into());
+                    return Task::none();
+                }
+                self.error_banner = None;
+                self.url_input.clear();
+                self.show_add_bar = false;
+                self.enqueue_download(url, None)
+            }
+            Message::IpcAddDownload(req) => {
+                self.error_banner = None;
+                self.enqueue_download(req.url, req.filename)
+            }
+            Message::Pause(id) => {
+                let manager = Arc::clone(&self.manager);
+                Task::perform(
+                    async move { manager.pause(id).await.map_err(|e| e.to_string()) },
+                    |res| match res { Ok(()) => Message::ActionFailed(String::new()), Err(e) => Message::ActionFailed(e) },
+                )
+            }
+            Message::Resume(id) => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.status = DownloadStatus::Queued;
+                    let task = item.task.clone();
+                    let manager = Arc::clone(&self.manager);
+                    return Task::perform(
+                        async move { manager.start(task).await.map_err(|e| e.to_string()) },
+                        |res| match res { Ok(()) => Message::ActionFailed(String::new()), Err(e) => Message::ActionFailed(e) },
+                    );
+                }
+                Task::none()
+            }
+            Message::StopAll => {
+                let ids: Vec<Uuid> = self.tasks.iter()
+                    .filter(|i| matches!(i.task.status, DownloadStatus::Downloading | DownloadStatus::Probing))
+                    .map(|i| i.task.id)
+                    .collect();
+                let manager = Arc::clone(&self.manager);
+                Task::perform(
+                    async move {
+                        for id in ids { let _ = manager.pause(id).await; }
+                        Ok::<(), String>(())
+                    },
+                    |_| Message::ActionFailed(String::new()),
+                )
+            }
+            Message::Remove(id) => {
+                self.tasks.retain(|i| i.task.id != id);
+                self.persist_tasks()
+            }
+            Message::ClearCompleted => {
+                self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
+                self.persist_tasks()
+            }
+            Message::OpenFolder(path) => {
+                let dir = path.parent().unwrap_or(&path).to_path_buf();
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                Task::none()
+            }
+            Message::ActionFailed(err) => {
+                if !err.is_empty() { self.error_banner = Some(err); }
+                Task::none()
+            }
+            Message::EngineEvent(event) => {
+                let persist = matches!(event,
+                    DownloadEvent::Paused { .. } | DownloadEvent::Completed { .. } | DownloadEvent::Failed { .. } | DownloadEvent::Checkpoint { .. }
+                );
+                self.handle_engine_event(event);
+                if persist { self.persist_tasks() } else { Task::none() }
+            }
+        }
+    }
+
+    fn handle_engine_event(&mut self, event: DownloadEvent) {
+        match event {
+            DownloadEvent::Started { id, filename, total_bytes } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.filename = filename;
+                    item.task.total_bytes = total_bytes;
+                    item.task.status = DownloadStatus::Downloading;
+                }
+            }
+            DownloadEvent::Progress { id, downloaded_bytes, total_bytes, speed_bps } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.downloaded_bytes = downloaded_bytes;
+                    item.task.total_bytes = total_bytes;
+                    item.speed_bps = speed_bps;
+                }
+            }
+            DownloadEvent::Checkpoint { id, downloaded_bytes, segments } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.downloaded_bytes = downloaded_bytes;
+                    if !segments.is_empty() {
+                        item.task.segments = segments;
+                    }
+                }
+            }
+            DownloadEvent::Paused { id, task } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task = task; item.speed_bps = 0;
+                }
+            }
+            DownloadEvent::Completed { id } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.status = DownloadStatus::Completed;
+                    item.speed_bps = 0;
+                    if let Some(total) = item.task.total_bytes {
+                        item.task.downloaded_bytes = total;
+                    }
+                }
+            }
+            DownloadEvent::Failed { id, error } => {
+                if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    item.task.status = DownloadStatus::Failed(error);
+                    item.speed_bps = 0;
+                }
+            }
+        }
+    }
+
+    fn count_in_sidebar(&self, item: SidebarItem) -> usize {
+        self.tasks.iter().filter(|i| item.matches_task(&i.task)).count()
+    }
+
+    fn total_speed(&self) -> u64 {
+        self.tasks.iter().map(|i| i.speed_bps).sum()
+    }
+
+    fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|i| matches!(i.task.status,
+            DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+        )).count()
+    }
+
+    // ─── View ─────────────────────────────────────────────────────────────────
+
+    fn view(&self) -> Element<'_, Message> {
+        let toolbar = self.view_toolbar();
+        let add_bar = if self.show_add_bar { Some(self.view_add_bar()) } else { None };
+        let error: Option<Element<'_, Message>> = self.error_banner.as_ref().map(|err| {
+            container(text(format!("Error: {err}")).size(13))
+                .padding([6, 14])
+                .width(Length::Fill)
+                .style(theme::error_style)
+                .into()
+        });
+
+        let sidebar = self.view_sidebar();
+        let table = self.view_table();
+        let statusbar = self.view_statusbar();
+
+        let content_area = row![sidebar, table].height(Length::Fill);
+
+        let mut root = column![toolbar];
+        if let Some(bar) = add_bar { root = root.push(bar); }
+        if let Some(err) = error { root = root.push(err); }
+        root = root.push(content_area).push(statusbar);
+
+        container(root).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn view_toolbar(&self) -> Element<'_, Message> {
+        fn btn<'a>(ic: &'static str, label: &'a str, msg: Option<Message>) -> iced::widget::Button<'a, Message> {
+            let mut b = button(
+                column![
+                    icon(ic, 20.0),
+                    text(label.to_string()).size(11),
+                ]
+                .align_x(Alignment::Center)
+                .spacing(2)
+                .width(Length::Fixed(72.0)),
+            )
+            .padding([6, 4])
+            .style(theme::toolbar_btn_style(false));
+            if let Some(m) = msg { b = b.on_press(m); }
+            b
+        }
+
+        let sep = || container(horizontal_rule(1))
+            .height(Length::Fixed(36.0))
+            .width(Length::Fixed(1.0))
+            .style(|_theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(theme::BORDER_SUBTLE)),
+                ..Default::default()
+            });
+
+        let toolbar_items: Element<'_, Message> = row![
+            btn("\u{e145}", "Add URL", Some(Message::ToggleAddBar)),
+            sep(),
+            btn("\u{e037}", "Resume", None),
+            btn("\u{e047}", "Stop", None),
+            btn("\u{e047}", "Stop All", Some(Message::StopAll)),
+            sep(),
+            btn("\u{e872}", "Delete", None),
+            btn("\u{e16c}", "Delete Completed", Some(Message::ClearCompleted)),
+            sep(),
+            column![
+                text("Speed Limit").size(10).color(theme::TEXT_DIM),
+                pick_list(&SpeedLimitOption::ALL[..], Some(self.speed_limit), Message::SelectSpeedLimit),
+            ].spacing(2),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into();
+
+        container(toolbar_items)
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::toolbar_style)
+            .into()
+    }
+
+    fn view_add_bar(&self) -> Element<'_, Message> {
+        container(
+            row![
+                text_input("URL download (https://...)", &self.url_input)
+                    .on_input(Message::UrlChanged)
+                    .on_submit(Message::AddDownload)
+                    .padding(8)
+                    .width(Length::FillPortion(4)),
+                text_input("Folder simpan", &self.save_dir_input)
+                    .on_input(Message::SaveDirChanged)
+                    .padding(8)
+                    .width(Length::FillPortion(2)),
+                button(text("+ Download").size(13)).padding([8, 16]).on_press(Message::AddDownload),
+                button(icon("\u{e5cd}", 14.0)).padding([8, 10]).on_press(Message::ToggleAddBar),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::header_row_style)
+        .into()
+    }
+
+    fn view_sidebar(&self) -> Element<'_, Message> {
+        let all_count = self.count_in_sidebar(SidebarItem::Category(FileCategory::All));
+        let mut col = column![
+            text("Categories").size(11).color(theme::TEXT_DIM),
+        ]
+        .spacing(1)
+        .padding([8, 0]);
+
+        // File type categories
+        for cat in FileCategory::ALL {
+            let count = self.count_in_sidebar(SidebarItem::Category(cat));
+            let item = SidebarItem::Category(cat);
+            let is_active = self.selected == item;
+            let (count, indent) = if cat == FileCategory::All {
+                (all_count, 0.0)
+            } else {
+                (count, 14.0)
+            };
+            let label: Element<'_, Message> = row![
+                iced::widget::horizontal_space().width(Length::Fixed(indent)),
+                icon(cat.icon(), 15.0),
+                text(format!("{} ({})", cat.label(), count)).size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+
+            col = col.push(
+                button(label)
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(theme::sidebar_item_style(is_active))
+                    .on_press(Message::SelectSidebar(item)),
+            );
+        }
+
+        // Status groups
+        col = col.push(text("").size(4));
+        col = col.push(text("Status").size(11).color(theme::TEXT_DIM));
+        for (ic, label, group) in [
+            ("\u{e03b}", "Unfinished", StatusGroup::Active),
+            ("\u{e86c}", "Finished", StatusGroup::Finished),
+            ("\u{e8b5}", "Queues", StatusGroup::Queues),
+        ] {
+            let count = self.count_in_sidebar(SidebarItem::Group(group));
+            let item = SidebarItem::Group(group);
+            let is_active = self.selected == item;
+            let label: Element<'_, Message> = row![
+                icon(ic, 15.0),
+                text(format!("{label} ({count})")).size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into();
+            col = col.push(
+                button(label)
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(theme::sidebar_item_style(is_active))
+                    .on_press(Message::SelectSidebar(item)),
+            );
+        }
+
+        container(scrollable(col))
+            .width(Length::Fixed(190.0))
+            .height(Length::Fill)
+            .style(theme::sidebar_style)
+            .into()
+    }
+
+    fn view_table(&self) -> Element<'_, Message> {
+        let visible: Vec<&DownloadItem> = self.tasks.iter()
+            .filter(|i| self.selected.matches_task(&i.task))
+            .collect();
+
+        // Table header
+        let header = container(
+            row![
+                text("Source").size(12).color(theme::TEXT_DIM).width(Length::Fixed(60.0)),
+                text("File Name").size(12).color(theme::TEXT_DIM).width(Length::FillPortion(4)),
+                text("Size").size(12).color(theme::TEXT_DIM).width(Length::Fixed(100.0)),
+                text("Status").size(12).color(theme::TEXT_DIM).width(Length::Fixed(110.0)),
+                text("Time Left").size(12).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
+                text("Transfer Rate").size(12).color(theme::TEXT_DIM).width(Length::Fixed(100.0)),
+                text("Actions").size(12).color(theme::TEXT_DIM).width(Length::Fixed(130.0)),
+            ]
+            .spacing(8)
+            .padding([6, 10])
+        )
+        .width(Length::Fill)
+        .style(theme::header_row_style);
+
+        let rows: Element<'_, Message> = if visible.is_empty() {
+            container(
+                column![
+                    text("Tidak ada file di kategori ini").size(16),
+                    row![
+                        text("Klik").size(13).color(theme::TEXT_DIM),
+                        icon("\u{e145}", 15.0).color(theme::TEXT_DIM),
+                        text("Add URL di toolbar untuk menambah unduhan.").size(13).color(theme::TEXT_DIM),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        } else {
+            let mut rows_col = column![].spacing(0);
+            for (idx, item) in visible.into_iter().enumerate() {
+                rows_col = rows_col.push(self.view_table_row(item, idx % 2 == 1));
+            }
+            scrollable(rows_col).width(Length::Fill).into()
+        };
+
+        column![header, rows]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_table_row(&self, item: &DownloadItem, alt: bool) -> Element<'_, Message> {
+        let task = &item.task;
+
+        // Source badge
+        let source_badge: Element<'_, Message> = container(
+            text("Web").size(11).color(iced::Color::WHITE),
+        )
+        .padding([2, 6])
+        .style(theme::badge_style(theme::BADGE_WEB))
+        .into();
+
+        // Status pill + progress bar inline
+        let (status_str, status_color) = match &task.status {
+            DownloadStatus::Queued => ("Queued", theme::TEXT_DIM),
+            DownloadStatus::Probing => ("Connecting", theme::ACCENT_BLUE),
+            DownloadStatus::Downloading => ("Downloading", theme::ACCENT_BLUE),
+            DownloadStatus::Paused => ("Paused", theme::ACCENT_AMBER),
+            DownloadStatus::Completed => ("Complete", theme::ACCENT_GREEN),
+            DownloadStatus::Failed(_) => ("Failed", theme::ACCENT_RED),
+        };
+
+        let progress = match task.total_bytes {
+            Some(total) if total > 0 => (task.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+
+        let status_cell: Element<'_, Message> = if matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Paused) {
+            column![
+                text(format!("{status_str} {:.0}%", progress * 100.0)).size(11).color(status_color),
+                progress_bar(0.0..=1.0, progress)
+                    .height(5)
+                    .style(theme::progress_bar_style(status_color)),
+            ]
+            .spacing(3)
+            .width(Length::Fixed(110.0))
+            .into()
+        } else {
+            text(status_str).size(12).color(status_color).width(Length::Fixed(110.0)).into()
+        };
+
+        // Size
+        let size_text = match task.total_bytes {
+            Some(total) => format_bytes(total),
+            None => "--".into(),
+        };
+
+        // Time left
+        let eta = match &task.status {
+            DownloadStatus::Downloading => format_eta(task.downloaded_bytes, task.total_bytes, item.speed_bps),
+            _ => "--".into(),
+        };
+
+        // Transfer rate
+        let rate = match &task.status {
+            DownloadStatus::Downloading => format_speed(item.speed_bps),
+            _ => "--".into(),
+        };
+
+        // Action buttons
+        let actions: Element<'_, Message> = match task.status {
+            DownloadStatus::Downloading | DownloadStatus::Probing => {
+                row![
+                    button(text("Pause").size(11)).padding([3, 8]).on_press(Message::Pause(task.id)),
+                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                ]
+                .spacing(4)
+                .width(Length::Fixed(130.0))
+                .into()
+            }
+            DownloadStatus::Paused | DownloadStatus::Failed(_) => {
+                row![
+                    button(text("Resume").size(11)).padding([3, 8]).on_press(Message::Resume(task.id)),
+                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                ]
+                .spacing(4)
+                .width(Length::Fixed(130.0))
+                .into()
+            }
+            DownloadStatus::Completed => {
+                row![
+                    button(
+                        row![icon("\u{e2c8}", 14.0), text("Buka").size(11)]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                    )
+                        .padding([3, 8])
+                        .on_press(Message::OpenFolder(task.destination.clone())),
+                    button(text("Hapus").size(11)).padding([3, 8]).on_press(Message::Remove(task.id)),
+                ]
+                .spacing(4)
+                .width(Length::Fixed(130.0))
+                .into()
+            }
+            _ => iced::widget::horizontal_space().into(),
+        };
+
+        let row_content = row![
+            source_badge,
+            column![
+                text(truncate_text(&task.filename, 55)).size(13),
+                text(truncate_text(&task.url, 70)).size(10).color(theme::TEXT_DIM),
+            ]
+            .spacing(1)
+            .width(Length::FillPortion(4)),
+            text(size_text).size(12).width(Length::Fixed(100.0)),
+            status_cell,
+            text(eta).size(12).color(theme::TEXT_DIM).width(Length::Fixed(80.0)),
+            text(rate).size(12).width(Length::Fixed(100.0)),
+            actions,
+        ]
+        .spacing(8)
+        .padding([7, 10])
+        .align_y(Alignment::Center);
+
+        container(row_content)
+            .width(Length::Fill)
+            .style(theme::row_style(alt))
+            .into()
+    }
+
+    fn view_statusbar(&self) -> Element<'_, Message> {
+        let total = self.tasks.len();
+        let active = self.active_count();
+        let speed = self.total_speed();
+
+        container(
+            row![
+                text(format!("{total} download(s)")).size(12).color(theme::TEXT_DIM),
+                iced::widget::horizontal_space(),
+                if active > 0 {
+                    text(format!("{active} aktif  \u{2022}  {}", format_speed(speed)))
+                        .size(12)
+                        .color(theme::ACCENT_BLUE)
+                } else {
+                    text("Idle").size(12).color(theme::TEXT_DIM)
+                },
+            ]
+            .padding([5, 12])
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .style(theme::statusbar_style)
+        .into()
+    }
+}
+

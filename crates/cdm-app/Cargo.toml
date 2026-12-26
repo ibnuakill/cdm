@@ -1,0 +1,11 @@
+[package]
+name = "cdm-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cdm-core = { path = "../cdm-core" }
+cdm-ipc = { path = "../cdm-ipc" }
+iced.workspace = true
+tokio.workspace = true
+uuid.workspace = true

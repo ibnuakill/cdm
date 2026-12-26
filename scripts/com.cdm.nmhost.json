@@ -1,0 +1,9 @@
+{
+  "name": "com.cdm.nmhost",
+  "description": "Central Download Manager (CDM) Native Messaging Host",
+  "path": "C:\\Path\\To\\cdm-nmhost.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+  ]
+}
