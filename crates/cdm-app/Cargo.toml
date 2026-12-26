@@ -7,5 +7,9 @@ edition.workspace = true
 cdm-core = { path = "../cdm-core" }
 cdm-ipc = { path = "../cdm-ipc" }
 iced.workspace = true
+reqwest.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com"] }

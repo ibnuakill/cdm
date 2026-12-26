@@ -156,6 +156,26 @@ pub fn error_style(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn danger_btn_style() -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status| {
+        let bg = match status {
+            button::Status::Hovered => ACCENT_RED,
+            button::Status::Pressed => Color { a: 0.75, ..ACCENT_RED },
+            _ => Color { a: 0.22, ..ACCENT_RED },
+        };
+        let fg = match status {
+            button::Status::Hovered => Color::WHITE,
+            _ => ACCENT_RED,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border { color: ACCENT_RED, width: 1.0, radius: 4.0.into() },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn menubar_btn_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status| {
         let bg = if active {

@@ -1,8 +1,12 @@
-﻿mod format;
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod disk;
+mod format;
 mod ipc;
 mod theme;
 
 use cdm_core::store::{default_state_path, load_config_sync, load_tasks, save_config_sync, save_tasks, AppConfig};
+use cdm_core::ProbeResult;
 use cdm_core::{DownloadEvent, DownloadManager, DownloadStatus, DownloadTask, EngineConfig};
 use cdm_ipc::AddDownloadRequest;
 use format::{
@@ -12,8 +16,8 @@ use format::{
 use iced::futures::channel::mpsc;
 use iced::futures::SinkExt;
 use iced::widget::{
-    button, column, container, horizontal_rule, pick_list, progress_bar, row, scrollable,
-    text, text_input,
+    button, checkbox, column, container, horizontal_rule, pick_list, progress_bar, row,
+    scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
@@ -108,6 +112,12 @@ impl FileCategory {
     }
 }
 
+impl std::fmt::Display for FileCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 // ─── Status Filter (tree section) ────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,9 +192,43 @@ struct DownloadItem {
     speed_bps: u64,
 }
 
+#[derive(Debug, Clone)]
+struct InfoDialog {
+    url: String,
+    filename: String,
+    save_dir: String,
+    category: FileCategory,
+    remember: bool,
+    description: String,
+    size: Option<u64>,
+    supports_range: bool,
+    free_bytes: Option<u64>,
+    probing: bool,
+    error: Option<String>,
+    probed_url: String,
+    filename_touched: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InfoProbeOutcome {
+    url: String,
+    result: Result<ProbeResult, String>,
+}
+
+#[derive(Debug, Clone)]
+struct DeleteConfirm {
+    id: Uuid,
+    name: String,
+    path: PathBuf,
+    has_file: bool,
+}
+
 struct CdmApp {
     manager: Arc<DownloadManager>,
+    delete_confirm: Option<DeleteConfirm>,
     state_path: PathBuf,
+    config: AppConfig,
+    info: Option<InfoDialog>,
     tasks: Vec<DownloadItem>,
     selected: SidebarItem,
     speed_limit: SpeedLimitOption,
@@ -227,21 +271,40 @@ enum Message {
     ToggleAbout,
     Reload,
     Exit,
+    InfoUrlChanged(String),
+    InfoUrlSubmit,
+    InfoFilenameChanged(String),
+    InfoDirChanged(String),
+    InfoCategoryChanged(FileCategory),
+    InfoRememberToggled(bool),
+    InfoDescriptionChanged(String),
+    InfoPickFolder,
+    InfoProbe(InfoProbeOutcome),
+    InfoStart,
+    InfoLater,
+    InfoCancel,
+    DeleteHistoryOnly(Uuid),
+    DeleteWithFile(Uuid),
+    DeleteCancel,
 }
 
 impl CdmApp {
     fn new() -> (Self, Task<Message>) {
         let state_path = default_state_path();
         let load_path = state_path.clone();
+        let config = load_config_sync();
         (
             Self {
                 manager: Arc::new(DownloadManager::new(EngineConfig::default())),
                 state_path,
+                config: config.clone(),
+                info: None,
+                delete_confirm: None,
                 tasks: Vec::new(),
                 selected: SidebarItem::Category(FileCategory::All),
                 speed_limit: SpeedLimitOption::Unlimited,
                 url_input: String::new(),
-                save_dir_input: load_config_sync()
+                save_dir_input: config
                     .save_dir
                     .filter(|d| !d.trim().is_empty())
                     .unwrap_or_else(default_download_dir),
@@ -257,13 +320,80 @@ impl CdmApp {
         )
     }
 
-    fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
+    /// Buka dialog "Download File Info" dan langsung probe URL-nya.
+    fn open_info_dialog(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
+        let filename_touched = custom_filename.is_some();
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| infer_filename_from_url(&url));
-        let dest = PathBuf::from(self.save_dir_input.trim()).join(&filename);
-        let task = DownloadTask::new(url, filename, dest);
+        let save_dir = self.save_dir_input.trim().to_string();
+        let free = disk::free_bytes(&save_dir);
+        self.info = Some(InfoDialog {
+            url: url.clone(),
+            filename,
+            save_dir,
+            category: FileCategory::Other,
+            remember: true,
+            description: String::new(),
+            size: None,
+            supports_range: false,
+            free_bytes: free,
+            probing: true,
+            error: None,
+            probed_url: String::new(),
+            filename_touched,
+        });
+        self.start_info_probe(url)
+    }
+
+    fn start_info_probe(&mut self, url: String) -> Task<Message> {
+        if let Some(d) = self.info.as_mut() {
+            d.probing = true;
+            d.error = None;
+        }
+        let probe_url = url.clone();
+        Task::perform(
+            async move {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let res = cdm_core::probe::probe_url(&client, &probe_url)
+                    .await
+                    .map_err(|e| e.to_string());
+                Ok::<InfoProbeOutcome, String>(InfoProbeOutcome { url: probe_url, result: res })
+            },
+            |res| match res {
+                Ok(outcome) => Message::InfoProbe(outcome),
+                Err(err) => Message::InfoProbe(InfoProbeOutcome {
+                    url: String::new(),
+                    result: Err(err),
+                }),
+            },
+        )
+    }
+
+    fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
+        let save_dir = self.save_dir_input.trim().to_string();
+        self.enqueue_download_to(url, custom_filename, save_dir, None)
+    }
+
+    fn enqueue_download_to(
+        &mut self,
+        url: String,
+        custom_filename: Option<String>,
+        save_dir: String,
+        description: Option<String>,
+    ) -> Task<Message> {
+        let filename = custom_filename
+            .map(|f| sanitize_filename(&f))
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| infer_filename_from_url(&url));
+        let dest = PathBuf::from(save_dir.trim()).join(&filename);
+        let mut task = DownloadTask::new(url, filename, dest);
+        task.save_dir = Some(save_dir);
+        task.description = description;
 
         self.tasks.insert(0, DownloadItem { task: task.clone(), speed_bps: 0 });
 
@@ -276,6 +406,27 @@ impl CdmApp {
             },
         );
         Task::batch([start, self.persist_tasks()])
+    }
+
+    /// "Download Later": masukkan ke daftar dengan status Queued tanpa mulai.
+    fn enqueue_download_to_queued(
+        &mut self,
+        url: String,
+        custom_filename: Option<String>,
+        save_dir: String,
+        description: Option<String>,
+    ) -> Task<Message> {
+        let filename = custom_filename
+            .map(|f| sanitize_filename(&f))
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| infer_filename_from_url(&url));
+        let dest = PathBuf::from(save_dir.trim()).join(&filename);
+        let mut task = DownloadTask::new(url, filename, dest);
+        task.save_dir = Some(save_dir);
+        task.description = description;
+        task.status = DownloadStatus::Queued;
+        self.tasks.insert(0, DownloadItem { task, speed_bps: 0 });
+        self.persist_tasks()
     }
 
     fn persist_tasks(&self) -> Task<Message> {
@@ -340,7 +491,8 @@ impl CdmApp {
             Message::UrlChanged(v) => { self.url_input = v; Task::none() }
             Message::SaveDirChanged(v) => {
                 self.save_dir_input = v;
-                save_config_sync(&AppConfig { save_dir: Some(self.save_dir_input.clone()) });
+                self.config.save_dir = Some(self.save_dir_input.clone());
+                save_config_sync(&self.config);
                 Task::none()
             }
             Message::ToggleAddBar => { self.show_add_bar = !self.show_add_bar; Task::none() }
@@ -359,12 +511,115 @@ impl CdmApp {
                 self.error_banner = None;
                 self.url_input.clear();
                 self.show_add_bar = false;
-                self.enqueue_download(url, None)
+                self.open_info_dialog(url, None)
             }
             Message::IpcAddDownload(req) => {
                 self.error_banner = None;
-                self.enqueue_download(req.url, req.filename)
+                self.open_info_dialog(req.url, req.filename)
             }
+            Message::InfoUrlChanged(v) => {
+                if let Some(d) = self.info.as_mut() { d.url = v; d.filename_touched = false; }
+                Task::none()
+            }
+            Message::InfoUrlSubmit => {
+                let url = self.info.as_ref().map(|d| d.url.trim().to_string()).unwrap_or_default();
+                if url.is_empty() {
+                    if let Some(d) = self.info.as_mut() { d.error = Some("URL tidak boleh kosong.".into()); }
+                    return Task::none();
+                }
+                self.start_info_probe(url)
+            }
+            Message::InfoFilenameChanged(v) => {
+                if let Some(d) = self.info.as_mut() { d.filename = v; d.filename_touched = true; }
+                Task::none()
+            }
+            Message::InfoDirChanged(v) => {
+                if let Some(d) = self.info.as_mut() { d.save_dir = v; }
+                Task::none()
+            }
+            Message::InfoCategoryChanged(cat) => {
+                if let Some(d) = self.info.as_mut() {
+                    d.category = cat;
+                    let key = cat.label();
+                    if let Some(dir) = self.config.category_dirs.get(key) {
+                        d.save_dir = dir.clone();
+                    }
+                    d.free_bytes = disk::free_bytes(&d.save_dir);
+                }
+                Task::none()
+            }
+            Message::InfoRememberToggled(v) => {
+                if let Some(d) = self.info.as_mut() { d.remember = v; }
+                Task::none()
+            }
+            Message::InfoDescriptionChanged(v) => {
+                if let Some(d) = self.info.as_mut() { d.description = v; }
+                Task::none()
+            }
+            Message::InfoPickFolder => {
+                let start = self.info.as_ref().map(|d| d.save_dir.clone());
+                let picked = disk::pick_folder("Pilih folder simpan", start.as_deref());
+                if let (Some(dir), Some(d)) = (picked, self.info.as_mut()) {
+                    d.save_dir = dir;
+                    d.free_bytes = disk::free_bytes(&d.save_dir);
+                }
+                Task::none()
+            }
+            Message::InfoProbe(outcome) => {
+                if let Some(d) = self.info.as_mut() {
+                    if d.url.trim() != outcome.url { return Task::none(); }
+                    d.probing = false;
+                    match outcome.result {
+                        Ok(probe) => {
+                            d.error = None;
+                            d.probed_url = probe.final_url;
+                            d.size = probe.total_bytes;
+                            d.supports_range = probe.supports_range;
+                            if !d.filename_touched && !probe.filename.is_empty() {
+                                d.filename = probe.filename;
+                            }
+                        }
+                        Err(err) => { d.error = Some(err); }
+                    }
+                }
+                Task::none()
+            }
+            Message::InfoStart => {
+                let Some(d) = self.info.clone() else { return Task::none(); };
+                let url = if d.probed_url.trim().is_empty() { d.url.trim().to_string() } else { d.probed_url.clone() };
+                if url.is_empty() {
+                    if let Some(dd) = self.info.as_mut() { dd.error = Some("URL tidak boleh kosong.".into()); }
+                    return Task::none();
+                }
+                let filename = sanitize_filename(&d.filename);
+                let filename = if filename.is_empty() { infer_filename_from_url(&url) } else { filename };
+                let save_dir = d.save_dir.trim().to_string();
+                if save_dir.is_empty() {
+                    if let Some(dd) = self.info.as_mut() { dd.error = Some("Folder simpan tidak boleh kosong.".into()); }
+                    return Task::none();
+                }
+                self.config.save_dir = Some(save_dir.clone());
+                if d.remember {
+                    self.config.category_dirs.insert(d.category.label().to_string(), save_dir.clone());
+                }
+                save_config_sync(&self.config);
+                self.save_dir_input = save_dir.clone();
+                self.info = None;
+                let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
+                self.enqueue_download_to(url, Some(filename), save_dir, desc)
+            }
+            Message::InfoLater => {
+                let Some(d) = self.info.clone() else { return Task::none(); };
+                let url = if d.probed_url.trim().is_empty() { d.url.trim().to_string() } else { d.probed_url.clone() };
+                if url.is_empty() { return Task::none(); }
+                let filename = sanitize_filename(&d.filename);
+                let filename = if filename.is_empty() { infer_filename_from_url(&url) } else { filename };
+                let save_dir = d.save_dir.trim().to_string();
+                self.info = None;
+                let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
+                self.enqueue_download_to_queued(url, Some(filename), save_dir, desc)
+            }
+            Message::InfoCancel => { self.info = None; Task::none() }
             Message::Pause(id) => {
                 let manager = Arc::clone(&self.manager);
                 Task::perform(
@@ -399,12 +654,111 @@ impl CdmApp {
                 )
             }
             Message::Remove(id) => {
-                self.tasks.retain(|i| i.task.id != id);
+                let Some(item) = self.tasks.iter().find(|i| i.task.id == id) else {
+                    return Task::none();
+                };
+                let path = item.task.destination.clone();
+                let has_file = path.exists() || item.task.part_path().exists();
+                self.delete_confirm = Some(DeleteConfirm {
+                    id,
+                    name: item.task.filename.clone(),
+                    path,
+                    has_file,
+                });
+                Task::none()
+            }
+            Message::DeleteHistoryOnly(id) => {
+                if id == Uuid::nil() {
+                    self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
+                } else {
+                    self.tasks.retain(|i| i.task.id != id);
+                }
+                self.delete_confirm = None;
                 self.persist_tasks()
             }
-            Message::ClearCompleted => {
+            Message::DeleteWithFile(id) if id == Uuid::nil() => {
+                let targets: Vec<(PathBuf, PathBuf)> = self
+                    .tasks
+                    .iter()
+                    .filter(|i| matches!(i.task.status, DownloadStatus::Completed))
+                    .map(|i| (i.task.destination.clone(), i.task.part_path()))
+                    .collect();
                 self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
-                self.persist_tasks()
+                self.delete_confirm = None;
+                let persist = self.persist_tasks();
+                let remove = Task::perform(
+                    async move {
+                        let mut errs: Vec<String> = Vec::new();
+                        for (dest, part) in targets {
+                            for p in [part, dest] {
+                                if p.exists() {
+                                    if let Err(e) = tokio::fs::remove_file(&p).await {
+                                        errs.push(format!("{}: {e}", p.display()));
+                                    }
+                                }
+                            }
+                        }
+                        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+                    },
+                    |res| match res {
+                        Ok(()) => Message::ActionFailed(String::new()),
+                        Err(err) => Message::ActionFailed(format!("Gagal hapus file: {err}")),
+                    },
+                );
+                Task::batch([persist, remove])
+            }
+            Message::DeleteWithFile(id) => {
+                let Some(item) = self.tasks.iter().find(|i| i.task.id == id) else {
+                    self.delete_confirm = None;
+                    return Task::none();
+                };
+                let dest = item.task.destination.clone();
+                let part = item.task.part_path();
+                let manager = Arc::clone(&self.manager);
+                self.tasks.retain(|i| i.task.id != id);
+                self.delete_confirm = None;
+                let persist = self.persist_tasks();
+                let remove = Task::perform(
+                    async move {
+                        let _ = manager.pause(id).await;
+                        let mut errs: Vec<String> = Vec::new();
+                        for p in [part, dest] {
+                            if p.exists() {
+                                if let Err(e) = tokio::fs::remove_file(&p).await {
+                                    errs.push(format!("{}: {e}", p.display()));
+                                }
+                            }
+                        }
+                        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+                    },
+                    |res| match res {
+                        Ok(()) => Message::ActionFailed(String::new()),
+                        Err(err) => Message::ActionFailed(format!("Gagal hapus file: {err}")),
+                    },
+                );
+                Task::batch([persist, remove])
+            }
+            Message::DeleteCancel => {
+                self.delete_confirm = None;
+                Task::none()
+            }
+            Message::ClearCompleted => {
+                let has_file = self
+                    .tasks
+                    .iter()
+                    .any(|i| matches!(i.task.status, DownloadStatus::Completed) && i.task.destination.exists());
+                if has_file {
+                    self.delete_confirm = Some(DeleteConfirm {
+                        id: Uuid::nil(),
+                        name: format!("{} file selesai", self.tasks.iter().filter(|i| matches!(i.task.status, DownloadStatus::Completed)).count()),
+                        path: PathBuf::new(),
+                        has_file: true,
+                    });
+                    Task::none()
+                } else {
+                    self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
+                    self.persist_tasks()
+                }
             }
             Message::OpenFolder(path) => {
                 let dir = path.parent().unwrap_or(&path).to_path_buf();
@@ -516,18 +870,20 @@ impl CdmApp {
             .height(Length::Fill)
             .into();
 
+        let mut top: Element<'_, Message> = base;
         if let Some(dropdown) = self.view_menu_dropdown() {
-            let with_dd: Element<'_, Message> = iced::widget::stack![base, dropdown].into();
-            if self.show_about {
-                iced::widget::stack![with_dd, self.view_about_modal()].into()
-            } else {
-                with_dd
-            }
-        } else if self.show_about {
-            iced::widget::stack![base, self.view_about_modal()].into()
-        } else {
-            base
+            top = iced::widget::stack![top, dropdown].into();
         }
+        if self.show_about {
+            top = iced::widget::stack![top, self.view_about_modal()].into();
+        }
+        if self.info.is_some() {
+            top = iced::widget::stack![top, self.view_info_dialog()].into();
+        }
+        if self.delete_confirm.is_some() {
+            top = iced::widget::stack![top, self.view_confirm_delete()].into();
+        }
+        top
     }
 
     fn view_menubar(&self) -> Element<'_, Message> {
@@ -628,6 +984,229 @@ impl CdmApp {
             .padding(iced::Padding { top: 26.0, right: 0.0, bottom: 0.0, left: offset })
             .into(),
         )
+    }
+
+    fn view_confirm_delete(&self) -> Element<'_, Message> {
+        let Some(c) = self.delete_confirm.as_ref() else {
+            return iced::widget::horizontal_space().into();
+        };
+
+        let detail: Element<'_, Message> = if c.path.as_os_str().is_empty() {
+            text(format!("{} entri selesai di daftar.", c.name))
+                .size(12)
+                .color(theme::TEXT_DIM)
+                .into()
+        } else {
+            text(c.path.display().to_string())
+                .size(11)
+                .color(theme::TEXT_DIM)
+                .into()
+        };
+
+        let warn: Element<'_, Message> = if c.has_file {
+            text("Pilih \"Hapus dengan file\" untuk ikut membuang file di disk. Tindakan ini tidak bisa dibatalkan.")
+                .size(11)
+                .color(theme::TEXT_DIM)
+                .into()
+        } else {
+            text("File tidak ditemukan di disk; hanya entri daftar yang dihapus.")
+                .size(11)
+                .color(theme::TEXT_DIM)
+                .into()
+        };
+
+        let body = column![
+            row![
+                icon("\u{e872}", 18.0).color(theme::ACCENT_RED),
+                text("Hapus dari daftar?").size(14),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            text(format!("File: {}", c.name)).size(12),
+            detail,
+            warn,
+            row![
+                iced::widget::horizontal_space(),
+                button(text("Hapus Riwayat").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::DeleteHistoryOnly(c.id)),
+                if c.has_file {
+                    button(text("Hapus dengan File").size(12))
+                        .padding([6, 14])
+                        .style(theme::danger_btn_style())
+                        .on_press(Message::DeleteWithFile(c.id))
+                } else {
+                    button(text("Hapus dengan File").size(12))
+                        .padding([6, 14])
+                        .style(theme::toolbar_btn_style(false))
+                },
+                button(text("Cancel").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::DeleteCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let card: Element<'_, Message> = container(body)
+            .padding(14)
+            .width(Length::Fixed(460.0))
+            .style(theme::modal_style())
+            .into();
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::dim_backdrop())
+            .into()
+    }
+
+    fn view_info_dialog(&self) -> Element<'_, Message> {
+        let Some(d) = self.info.as_ref() else {
+            return iced::widget::horizontal_space().into();
+        };
+
+        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM);
+
+        let size_text = match d.size {
+            Some(n) => format_bytes(n),
+            None if d.probing => "Mengukur...".to_string(),
+            None => "--".to_string(),
+        };
+        let free_text = match d.free_bytes {
+            Some(n) => format!("Free: {}", format_bytes(n)),
+            None => String::new(),
+        };
+
+        const CATEGORIES: [FileCategory; 7] = FileCategory::ALL;
+
+        let form = column![
+            label("URL"),
+            text_input("https://...", &d.url)
+                .on_input(Message::InfoUrlChanged)
+                .on_submit(Message::InfoUrlSubmit)
+                .padding([6, 8])
+                .size(12),
+            row![
+                column![
+                    label("Category"),
+                    pick_list(&CATEGORIES[..], Some(d.category), Message::InfoCategoryChanged)
+                        .text_size(12)
+                        .padding([4, 8])
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                column![
+                    label("Save to"),
+                    text_input("Folder", &d.save_dir)
+                        .on_input(Message::InfoDirChanged)
+                        .padding([6, 8])
+                        .size(12)
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(icon("\u{e2c8}", 16.0))
+                    .padding([6, 8])
+                    .on_press(Message::InfoPickFolder),
+            ]
+            .spacing(8)
+            .align_y(Alignment::End),
+            label("File name"),
+            text_input("nama file", &d.filename)
+                .on_input(Message::InfoFilenameChanged)
+                .padding([6, 8])
+                .size(12),
+            checkbox("Remember this path for this category", d.remember)
+                .on_toggle(Message::InfoRememberToggled)
+                .size(14)
+                .text_size(11),
+            label("Description"),
+            text_input("(opsional)", &d.description)
+                .on_input(Message::InfoDescriptionChanged)
+                .padding([6, 8])
+                .size(12),
+            label("Server"),
+            text(format!(
+                "{}  {}",
+                if d.supports_range { "Multi-koneksi" } else { "Single-koneksi" },
+                if d.probing { "• memeriksa..." } else { "" }
+            ))
+            .size(11)
+            .color(theme::TEXT_DIM),
+        ]
+        .spacing(6)
+        .width(Length::FillPortion(3));
+
+        let preview = column![
+            icon("\u{e24d}", 44.0).color(theme::TEXT_DIM),
+            text(size_text).size(13),
+            text(free_text).size(11).color(theme::TEXT_DIM),
+            button(text("Preview").size(11))
+                .padding([5, 12])
+                .style(theme::toolbar_btn_style(false)),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::FillPortion(1));
+
+        let error: Option<Element<'_, Message>> = d.error.as_ref().map(|err| {
+            container(text(format!("Error: {err}")).size(11).color(theme::ACCENT_RED))
+                .padding([4, 8])
+                .width(Length::Fill)
+                .style(theme::error_style)
+                .into()
+        });
+
+        let mut body = column![
+            row![
+                icon("\u{f090}", 18.0).color(theme::ACCENT_BLUE),
+                text("Download File Info").size(14),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            row![form, preview].spacing(14),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+        if let Some(err) = error { body = body.push(err); }
+        body = body.push(
+            row![
+                iced::widget::horizontal_space(),
+                button(text("Download Later").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::InfoLater),
+                button(text("Start Download").size(12))
+                    .padding([6, 14])
+                    .on_press(Message::InfoStart),
+                button(text("Cancel").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::InfoCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        let card: Element<'_, Message> = container(body)
+            .padding(14)
+            .width(Length::Fixed(560.0))
+            .style(theme::modal_style())
+            .into();
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::dim_backdrop())
+            .into()
     }
 
     fn view_about_modal(&self) -> Element<'_, Message> {

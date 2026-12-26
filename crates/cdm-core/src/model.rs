@@ -49,6 +49,12 @@ pub struct DownloadTask {
     pub status: DownloadStatus,
     pub connections: u8,
     pub segments: Vec<Segment>,
+    /// Deskripsi opsional yang diisi user di dialog Download File Info.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Folder tujuan asli (sebelum nama file ditempel) untuk dialog info.
+    #[serde(default)]
+    pub save_dir: Option<String>,
 }
 
 impl DownloadTask {
@@ -63,6 +69,8 @@ impl DownloadTask {
             status: DownloadStatus::Queued,
             connections: 4,
             segments: Vec::new(),
+            description: None,
+            save_dir: None,
         }
     }
 

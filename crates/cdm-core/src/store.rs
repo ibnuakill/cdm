@@ -24,6 +24,9 @@ pub fn config_path() -> PathBuf {
 pub struct AppConfig {
     #[serde(default)]
     pub save_dir: Option<String>,
+    /// Folder tujuan per kategori (mis. "Documents" -> "D:\\Data\\Docs").
+    #[serde(default)]
+    pub category_dirs: std::collections::HashMap<String, String>,
 }
 
 pub fn load_config_sync() -> AppConfig {
