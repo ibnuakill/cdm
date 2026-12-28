@@ -4,6 +4,7 @@ mod autostart;
 mod disk;
 mod format;
 mod ipc;
+mod nmhost;
 mod options;
 mod preview;
 mod scheduler;
@@ -29,6 +30,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub fn main() -> iced::Result {
+    // Chrome/Edge/Brave memanggil exe ini dengan argumen origin ekstensi
+    // (chrome-extension://<id>/) — mode native messaging, bukan GUI.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if nmhost::is_nmhost_invocation(&args) {
+        let _ = nmhost::run();
+        std::process::exit(0);
+    }
     iced::application("Central Download Manager", CdmApp::update, CdmApp::view)
         .theme(|_| Theme::TokyoNight)
         .font(include_bytes!("../assets/MaterialIcons-Regular.ttf").as_slice())

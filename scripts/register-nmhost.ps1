@@ -6,7 +6,7 @@ param(
 )
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-if (-not $ExePath) { $ExePath = Join-Path $scriptDir "..\target\release\cdm-nmhost.exe" }
+if (-not $ExePath) { $ExePath = Join-Path $scriptDir "..\target\release\cdm-app.exe" }
 
 $resolvedExe = (Resolve-Path $ExePath -ErrorAction Stop).Path
 $manifestPath = Join-Path $scriptDir "com.cdm.nmhost.generated.json"

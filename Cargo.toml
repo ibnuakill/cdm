@@ -4,7 +4,6 @@ members = [
     "crates/cdm-ipc",
     "crates/cdm-core",
     "crates/cdm-app",
-    "crates/cdm-nmhost",
 ]
 
 [workspace.package]

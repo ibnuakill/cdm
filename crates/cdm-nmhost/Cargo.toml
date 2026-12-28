@@ -1,8 +1,0 @@
-[package]
-name = "cdm-nmhost"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-cdm-ipc = { path = "../cdm-ipc" }
-serde_json.workspace = true

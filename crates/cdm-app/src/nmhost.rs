@@ -1,7 +1,19 @@
+//! Mode native messaging host di dalam binary cdm-app.exe.
+//!
+//! Chrome/Edge/Brave menjalankan exe ini dengan argumen origin
+//! (`chrome-extension://<id>/`) — kalau argumen itu ada, kita masuk mode
+//! stdio native messaging, bukan GUI.
+
 use cdm_ipc::{decode_line, encode_line, IpcMessage, DEFAULT_IPC_ADDR};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+
+/// Apakah proses dijalankan sebagai native messaging host.
+pub fn is_nmhost_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a.starts_with("chrome-extension://") || a == "--nmhost")
+}
 
 fn read_native_message() -> io::Result<Option<IpcMessage>> {
     let mut len_buf = [0u8; 4];
@@ -32,19 +44,16 @@ fn write_native_message(msg: &IpcMessage) -> io::Result<()> {
 }
 
 fn spawn_app() -> bool {
-    // cdm-app.exe biasanya satu folder dengan cdm-nmhost.exe.
+    // Satu binary: spawn diri sendiri tanpa argumen native-messaging.
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let app = dir.join("cdm-app.exe");
-    if !app.exists() {
-        return false;
-    }
-    std::process::Command::new(app)
-        .current_dir(dir)
+    // Jangan warisi pipe stdio milik Chrome ke proses GUI.
+    use std::process::Stdio;
+    std::process::Command::new(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .is_ok()
 }
@@ -125,11 +134,11 @@ fn forward_to_app(msg: &IpcMessage) -> IpcMessage {
     }
 }
 
-fn main() -> io::Result<()> {
+/// Loop native messaging (dipanggil dari main saat mode nmhost).
+pub fn run() -> io::Result<()> {
     while let Some(msg) = read_native_message()? {
         let reply = forward_to_app(&msg);
         write_native_message(&reply)?;
     }
-
     Ok(())
 }
