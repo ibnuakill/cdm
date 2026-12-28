@@ -31,19 +31,53 @@ fn write_native_message(msg: &IpcMessage) -> io::Result<()> {
     stdout.flush()
 }
 
+fn spawn_app() -> bool {
+    // cdm-app.exe biasanya satu folder dengan cdm-nmhost.exe.
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let app = dir.join("cdm-app.exe");
+    if !app.exists() {
+        return false;
+    }
+    std::process::Command::new(app)
+        .current_dir(dir)
+        .spawn()
+        .is_ok()
+}
+
 fn forward_to_app(msg: &IpcMessage) -> IpcMessage {
     let addr = DEFAULT_IPC_ADDR.parse().expect("valid static IPC address");
     let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
         Ok(s) => s,
         Err(err) => {
-            return IpcMessage::Ack {
-                ok: false,
-                message: Some(format!("Aplikasi CDM belum berjalan ({err})")),
-            };
+            // Aplikasi belum jalan: nyalakan otomatis lalu tunggu siap.
+            if !spawn_app() {
+                return IpcMessage::Ack {
+                    ok: false,
+                    message: Some(format!("Aplikasi CDM belum berjalan ({err})")),
+                };
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+                    break s;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return IpcMessage::Ack {
+                        ok: false,
+                        message: Some("Aplikasi CDM gagal dijalankan otomatis".into()),
+                    };
+                }
+            }
         }
     };
 
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut writer = match stream.try_clone() {

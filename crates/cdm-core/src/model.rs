@@ -55,6 +55,9 @@ pub struct DownloadTask {
     /// Folder tujuan asli (sebelum nama file ditempel) untuk dialog info.
     #[serde(default)]
     pub save_dir: Option<String>,
+    /// Task ini dijalankan oleh engine torrent, bukan HTTP.
+    #[serde(default)]
+    pub is_torrent: bool,
 }
 
 impl DownloadTask {
@@ -71,6 +74,7 @@ impl DownloadTask {
             segments: Vec::new(),
             description: None,
             save_dir: None,
+            is_torrent: false,
         }
     }
 

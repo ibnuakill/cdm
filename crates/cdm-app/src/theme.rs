@@ -15,6 +15,7 @@ pub const ACCENT_GREEN: Color = Color::from_rgb(0.22, 0.78, 0.50);
 pub const ACCENT_AMBER: Color = Color::from_rgb(0.95, 0.68, 0.22);
 pub const ACCENT_RED: Color = Color::from_rgb(0.88, 0.32, 0.34);
 pub const BADGE_WEB: Color = Color::from_rgb(0.22, 0.65, 0.35);
+pub const BADGE_TORRENT: Color = Color::from_rgb(0.55, 0.35, 0.85);
 
 pub const BG_MENUBAR: Color = Color::from_rgb(0.098, 0.110, 0.129);
 
@@ -69,6 +70,13 @@ pub fn header_row_style(_theme: &Theme) -> container::Style {
 pub fn row_style(alt: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(if alt { BG_ROW_ALT } else { BG_ROW })),
+        ..Default::default()
+    }
+}
+
+pub fn row_selected_style() -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_ROW_SELECTED)),
         ..Default::default()
     }
 }

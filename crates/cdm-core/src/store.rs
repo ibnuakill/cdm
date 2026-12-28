@@ -27,6 +27,15 @@ pub struct AppConfig {
     /// Folder tujuan per kategori (mis. "Documents" -> "D:\\Data\\Docs").
     #[serde(default)]
     pub category_dirs: std::collections::HashMap<String, String>,
+    /// Jalankan CDM otomatis saat login Windows.
+    #[serde(default)]
+    pub autostart: Option<bool>,
+    /// Jumlah unduhan paralel maksimum.
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    /// Port listen torrent (0 = acak).
+    #[serde(default)]
+    pub torrent_port: Option<u16>,
 }
 
 pub fn load_config_sync() -> AppConfig {

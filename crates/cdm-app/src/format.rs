@@ -9,6 +9,29 @@ pub fn default_download_dir() -> String {
 }
 
 pub fn infer_filename_from_url(url: &str) -> String {
+    // Magnet: nama ada di parameter `dn`; tanpa itu pakai info hash.
+    let trimmed = url.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        for part in trimmed.split('&') {
+            if let Some(rest) = part.strip_prefix("dn=") {
+                let name = url_decode(rest);
+                let name = sanitize_filename(&name);
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        if let Some(idx) = trimmed.to_ascii_lowercase().find("btih:") {
+            let hash: String = trimmed[idx + 5..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !hash.is_empty() {
+                return hash;
+            }
+        }
+        return "torrent".to_string();
+    }
     url.split('?')
         .next()
         .and_then(|base| base.rsplit('/').next())
@@ -16,6 +39,36 @@ pub fn infer_filename_from_url(url: &str) -> String {
         .map(sanitize_filename)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "download.bin".to_string())
+}
+
+/// Decode %XX dan '+' pada query magnet.
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 /// Ambil satu komponen path saja; tolak nama kosong / `.` / `..`.

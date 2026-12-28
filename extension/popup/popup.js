@@ -1,6 +1,9 @@
 const toggle = document.getElementById("toggle-enabled");
-const statusBox = document.getElementById("status-box");
+const statusCard = document.getElementById("status-card");
+const statusTitle = document.getElementById("status-title");
+const statusDesc = document.getElementById("status-desc");
 const refreshBtn = document.getElementById("refresh-status");
+const refreshIcon = document.getElementById("refresh-icon");
 
 chrome.storage.local.get({ enabled: true }, ({ enabled }) => {
   toggle.checked = enabled;
@@ -10,19 +13,31 @@ toggle.addEventListener("change", () => {
   chrome.storage.local.set({ enabled: toggle.checked });
 });
 
+function setStatus(kind, title, desc) {
+  statusCard.className = `status-card ${kind}`;
+  statusTitle.textContent = title;
+  statusDesc.textContent = desc;
+}
+
 function checkConnection() {
-  statusBox.textContent = "Memeriksa koneksi...";
-  statusBox.className = "status-box";
+  refreshBtn.disabled = true;
+  refreshIcon.classList.add("spinning");
+  setStatus("busy", "Memeriksa koneksi...", "Menghubungkan ke aplikasi desktop");
 
   chrome.runtime.sendMessage({ type: "check_status" }, (res) => {
+    refreshBtn.disabled = false;
+    refreshIcon.classList.remove("spinning");
+
     if (chrome.runtime.lastError || !res) {
-      statusBox.textContent = "Gagal menghubungi background extension.";
-      statusBox.className = "status-box status-err";
+      setStatus("err", "Gagal terhubung", "Background extension tidak merespons");
       return;
     }
 
-    statusBox.textContent = res.message;
-    statusBox.className = res.connected ? "status-box status-ok" : "status-box status-err";
+    if (res.connected) {
+      setStatus("ok", "Terhubung", res.message || "Aplikasi CDM siap menerima unduhan");
+    } else {
+      setStatus("err", "Belum terhubung", res.message || "Aplikasi CDM belum berjalan");
+    }
   });
 }
 
