@@ -336,6 +336,10 @@ struct InfoDialog {
     pending_start: bool,
     /// Kualitas YouTube yang dipilih dari panel ekstensi (itag).
     itag: Option<u32>,
+    /// User-Agent browser dari ekstensi (bila task berasal dari sana).
+    user_agent: Option<String>,
+    /// Halaman asal (Referer) dari ekstensi.
+    referrer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -588,10 +592,17 @@ impl CdmApp {
 
     /// Buka dialog "Download File Info" dan langsung probe URL-nya.
     fn open_info_dialog(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
-        self.open_info_dialog_itag(url, custom_filename, None)
+        self.open_info_dialog_full(url, custom_filename, None, None, None)
     }
 
-    fn open_info_dialog_itag(&mut self, url: String, custom_filename: Option<String>, itag: Option<u32>) -> Task<Message> {
+    fn open_info_dialog_full(
+        &mut self,
+        url: String,
+        custom_filename: Option<String>,
+        itag: Option<u32>,
+        user_agent: Option<String>,
+        referrer: Option<String>,
+    ) -> Task<Message> {
         let filename_touched = custom_filename.is_some();
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
@@ -615,6 +626,8 @@ impl CdmApp {
             filename_touched,
             pending_start: false,
             itag,
+            user_agent,
+            referrer,
         });
         self.start_info_probe(url)
     }
@@ -626,6 +639,8 @@ impl CdmApp {
         }
         let probe_url = url.clone();
         let itag = self.info.as_ref().and_then(|d| d.itag);
+        let user_agent = self.info.as_ref().and_then(|d| d.user_agent.clone());
+        let referrer = self.info.as_ref().and_then(|d| d.referrer.clone());
         Task::perform(
             async move {
                 let client = reqwest::Client::builder()
@@ -634,19 +649,29 @@ impl CdmApp {
                     .map_err(|e| e.to_string())?;
                 let res = if cdm_core::youtube::is_youtube_url(&probe_url) {
                     match cdm_core::youtube::resolve(&client, &probe_url, itag).await {
-                        Ok(v) => cdm_core::probe::probe_url(&client, &v.url)
-                            .await
-                            .map(|mut p| {
-                                p.filename = v.filename;
-                                p
-                            })
-                            .map_err(|e| e.to_string()),
+                        Ok(v) => cdm_core::probe::probe_url(
+                            &client,
+                            &v.url,
+                            user_agent.as_deref(),
+                            referrer.as_deref(),
+                        )
+                        .await
+                        .map(|mut p| {
+                            p.filename = v.filename;
+                            p
+                        })
+                        .map_err(|e| e.to_string()),
                         Err(e) => Err(e.to_string()),
                     }
                 } else {
-                    cdm_core::probe::probe_url(&client, &probe_url)
-                        .await
-                        .map_err(|e| e.to_string())
+                    cdm_core::probe::probe_url(
+                        &client,
+                        &probe_url,
+                        user_agent.as_deref(),
+                        referrer.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
                 };
                 Ok::<InfoProbeOutcome, String>(InfoProbeOutcome { url: probe_url, result: res })
             },
@@ -662,7 +687,7 @@ impl CdmApp {
 
     fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
         let save_dir = self.save_dir_input.trim().to_string();
-        self.enqueue_download_to(url, custom_filename, save_dir, None, None)
+        self.enqueue_download_to(url, custom_filename, save_dir, None, None, None, None)
     }
 
     fn enqueue_download_to(
@@ -672,6 +697,8 @@ impl CdmApp {
         save_dir: String,
         description: Option<String>,
         itag: Option<u32>,
+        user_agent: Option<String>,
+        referrer: Option<String>,
     ) -> Task<Message> {
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
@@ -682,6 +709,8 @@ impl CdmApp {
         task.save_dir = Some(save_dir.clone());
         task.description = description;
         task.itag = itag;
+        task.user_agent = user_agent;
+        task.referrer = referrer;
 
         // Cegah entri ganda untuk URL yang masih aktif/antre.
         if let Some(existing) = self.tasks.iter().find(|i| {
@@ -749,6 +778,8 @@ impl CdmApp {
         save_dir: String,
         description: Option<String>,
         itag: Option<u32>,
+        user_agent: Option<String>,
+        referrer: Option<String>,
     ) -> Task<Message> {
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
@@ -759,6 +790,8 @@ impl CdmApp {
         task.save_dir = Some(save_dir);
         task.description = description;
         task.itag = itag;
+        task.user_agent = user_agent;
+        task.referrer = referrer;
         task.status = DownloadStatus::Queued;
         self.tasks.insert(0, DownloadItem { task, speed_bps: 0, is_torrent: false, upload_bps: 0, peers: 0 });
         self.persist_tasks()
@@ -1157,7 +1190,7 @@ impl CdmApp {
                     self.torrent_input = req.url;
                     return self.update(Message::AddTorrent);
                 }
-                self.open_info_dialog_itag(req.url, req.filename, req.itag)
+                self.open_info_dialog_full(req.url, req.filename, req.itag, req.user_agent, req.referrer)
             }
             Message::ToggleAddTorrent => {
                 self.show_add_torrent = !self.show_add_torrent;
@@ -1518,6 +1551,7 @@ impl CdmApp {
                             d.probed_url = probe.final_url;
                             d.size = probe.total_bytes;
                             d.supports_range = probe.supports_range;
+                            d.user_agent = Some(probe.user_agent);
                             if !d.filename_touched && !probe.filename.is_empty() {
                                 d.filename = probe.filename;
                             }
@@ -1566,7 +1600,15 @@ impl CdmApp {
                 self.save_dir_input = save_dir.clone();
                 self.info = None;
                 let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
-                self.enqueue_download_to(url, Some(filename), save_dir, desc, d.itag)
+                self.enqueue_download_to(
+                    url,
+                    Some(filename),
+                    save_dir,
+                    desc,
+                    d.itag,
+                    d.user_agent,
+                    d.referrer,
+                )
             }
             Message::InfoLater => {
                 let Some(d) = self.info.clone() else { return Task::none(); };
@@ -1584,7 +1626,15 @@ impl CdmApp {
                 let save_dir = d.save_dir.trim().to_string();
                 self.info = None;
                 let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
-                self.enqueue_download_to_queued(url, Some(filename), save_dir, desc, d.itag)
+                self.enqueue_download_to_queued(
+                    url,
+                    Some(filename),
+                    save_dir,
+                    desc,
+                    d.itag,
+                    d.user_agent,
+                    d.referrer,
+                )
             }
             Message::InfoCancel => { self.info = None; Task::none() }
             Message::Pause(id) => {

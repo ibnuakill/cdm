@@ -208,6 +208,25 @@ impl DownloadManager {
     }
 }
 
+/// Client per-task: UA yang berhasil di probe + Referer halaman asal.
+fn build_task_client(user_agent: &str, referrer: Option<&str>) -> Client {
+    use reqwest::header::{HeaderMap, HeaderValue, REFERER};
+    let mut default_headers = HeaderMap::new();
+    if let Some(r) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            default_headers.insert(REFERER, v);
+        }
+    }
+    let mut builder = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(user_agent);
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
 fn validator_differs(old: Option<&str>, new: Option<&str>) -> bool {
     matches!((old, new), (Some(a), Some(b)) if a != b)
 }
@@ -282,11 +301,23 @@ async fn run_task(
     } else {
         task.url.clone()
     };
-    let probe = probe_url(client, &source_url).await?;
+    let probe = probe_url(
+        client,
+        &source_url,
+        task.user_agent.as_deref(),
+        task.referrer.as_deref(),
+    )
+    .await?;
 
     if *cancel_rx.borrow() {
         return Err(DownloadError::Paused);
     }
+
+    // Pakai UA yang berhasil saat probe (UA ekstensi / fallback browser) untuk
+    // semua permintaan segmen, plus Referer dari halaman asal.
+    task.user_agent = Some(probe.user_agent.clone());
+    let task_client = build_task_client(&probe.user_agent, task.referrer.as_deref());
+    let client: &Client = &task_client;
 
     if task.filename.is_empty() {
         task.filename = probe.filename;
@@ -987,5 +1018,101 @@ mod tests {
         assert_eq!(retry_delay(0), Duration::from_millis(500));
         assert_eq!(retry_delay(1), Duration::from_millis(1000));
         assert_eq!(retry_delay(20), RETRY_MAX_DELAY);
+    }
+
+    #[tokio::test]
+    async fn engine_uses_task_fallback_ua_and_referer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const BODY: &[u8] = b"0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let lower = text.to_ascii_lowercase();
+                let allowed = lower.contains("user-agent: mozilla/5.0")
+                    && lower.contains("referer: https://origin.example/page");
+                let mut start = 0usize;
+                let mut end = BODY.len() - 1;
+                let mut ranged = false;
+                if let Some(pos) = lower.find("range: bytes=") {
+                    let spec = text[pos + "range: bytes=".len()..]
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if let Some((a, b)) = spec.split_once('-') {
+                        if let Ok(s) = a.trim().parse::<usize>() {
+                            start = s.min(BODY.len() - 1);
+                            if let Ok(e) = b.trim().parse::<usize>() {
+                                end = e.min(BODY.len() - 1);
+                            }
+                            ranged = true;
+                        }
+                    }
+                }
+                let head = if !allowed {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if ranged {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len(),
+                        end - start + 1
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    )
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                if allowed {
+                    let _ = sock.write_all(&BODY[start..=end]).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let manager = DownloadManager::new(EngineConfig::default());
+        let dir = std::env::temp_dir().join(format!("cdm-ua-test-{}", Uuid::new_v4()));
+        let dest = dir.join("file.bin");
+        let mut task = DownloadTask::new(format!("http://{addr}/file.bin"), "file.bin", dest.clone());
+        task.connections = 1;
+        task.user_agent = Some("SomeExtensionUA/1".to_string());
+        task.referrer = Some("https://origin.example/page".to_string());
+
+        let mut rx = manager.subscribe();
+        manager.start(task).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(DownloadEvent::Completed { .. }) => break Ok(()),
+                    Ok(DownloadEvent::Failed { error, .. }) => break Err(error),
+                    Ok(_) => {}
+                    Err(_) => break Err("event stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("download timed out");
+        assert_eq!(outcome, Ok(()));
+        let data = fs::read(&dest).await.unwrap();
+        assert_eq!(data, BODY);
+        let _ = fs::remove_dir_all(&dir).await;
+        server.abort();
     }
 }

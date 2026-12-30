@@ -38,6 +38,8 @@ pub struct ProbeResult {
     pub supports_range: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// User-Agent yang berhasil dipakai probe; dipakai juga oleh engine.
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +73,12 @@ pub struct DownloadTask {
     /// SHA-256 (hex) yang diharapkan; diverifikasi sebelum file di-rename.
     #[serde(default)]
     pub expected_checksum: Option<String>,
+    /// User-Agent dari browser (ekstensi) atau fallback yang dipakai server.
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Halaman asal (Referer) yang dikirim ekstensi, untuk server anti-hotlink.
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 impl DownloadTask {
@@ -92,6 +100,8 @@ impl DownloadTask {
             etag: None,
             last_modified: None,
             expected_checksum: None,
+            user_agent: None,
+            referrer: None,
         }
     }
 

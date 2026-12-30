@@ -2,17 +2,91 @@ use crate::error::DownloadError;
 use crate::model::ProbeResult;
 use reqwest::header::{
     HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED,
-    RANGE,
+    RANGE, REFERER, USER_AGENT,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
+
+/// UA browser fallback untuk server yang menolak UA `CDM/x.y.z`.
+pub const BROWSER_FALLBACK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn cdm_user_agent() -> String {
+    concat!("CDM/", env!("CARGO_PKG_VERSION")).to_string()
+}
+
+fn is_ua_rejection(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 401 | 403 | 404 | 406 | 451)
+}
+
+/// Urutan UA yang dicoba: UA dari task/ekstensi bila ada, lalu UA CDM, lalu
+/// fallback UA browser. Dedupe tanpa peduli huruf besar/kecil.
+fn candidate_user_agents(preferred: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(p.to_string());
+    }
+    for ua in [cdm_user_agent(), BROWSER_FALLBACK_UA.to_string()] {
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(&ua)) {
+            out.push(ua);
+        }
+    }
+    out
+}
+
+fn apply_headers(mut req: RequestBuilder, ua: &str, referrer: Option<&str>) -> RequestBuilder {
+    req = req.header(USER_AGENT, ua);
+    if let Some(r) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(v) = HeaderValue::from_str(r) {
+            req = req.header(REFERER, v);
+        }
+    }
+    req
+}
 
 /// Melakukan probe URL untuk mengetahui ukuran file, nama file, dukungan HTTP Range,
 /// serta validator (ETag / Last-Modified) yang dipakai untuk resume aman.
 ///
 /// Cukup satu permintaan ranged GET `bytes=0-0` untuk mendapatkan metadata; HEAD
 /// hanya dipakai sebagai fallback bila server membalas 416 (file kosong).
-pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult, DownloadError> {
-    let resp = client.get(url).header(RANGE, "bytes=0-0").send().await?;
+///
+/// `user_agent` adalah UA dari task (dikirim ekstensi). Server yang menolak UA
+/// (400/401/403/404/406/451) dicoba ulang dengan UA CDM lalu fallback UA browser;
+/// `ProbeResult.user_agent` berisi UA yang berhasil dipakai.
+pub async fn probe_url(
+    client: &Client,
+    url: &str,
+    user_agent: Option<&str>,
+    referrer: Option<&str>,
+) -> Result<ProbeResult, DownloadError> {
+    let mut last_err: Option<DownloadError> = None;
+    for ua in candidate_user_agents(user_agent) {
+        match probe_once(client, url, &ua, referrer).await {
+            Ok(mut res) => {
+                res.user_agent = ua;
+                return Ok(res);
+            }
+            Err(err) => {
+                let retry = matches!(&err, DownloadError::UnexpectedStatus(s) if is_ua_rejection(*s));
+                if retry {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or(DownloadError::UnexpectedStatus(StatusCode::FORBIDDEN)))
+}
+
+async fn probe_once(
+    client: &Client,
+    url: &str,
+    ua: &str,
+    referrer: Option<&str>,
+) -> Result<ProbeResult, DownloadError> {
+    let resp = apply_headers(client.get(url), ua, referrer)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await?;
     let status = resp.status();
     let final_url = resp.url().to_string();
     let headers = resp.headers().clone();
@@ -32,7 +106,7 @@ pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult, Downlo
         }
         StatusCode::RANGE_NOT_SATISFIABLE => {
             // File kosong atau server menolak range: coba HEAD untuk metadata.
-            if let Ok(head) = client.head(&final_url).send().await {
+            if let Ok(head) = apply_headers(client.head(&final_url), ua, referrer).send().await {
                 if head.status().is_success() {
                     let h = head.headers().clone();
                     let head_url = head.url().to_string();
@@ -43,6 +117,7 @@ pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult, Downlo
                         supports_range: false,
                         etag: header_string(&h, ETAG),
                         last_modified: header_string(&h, LAST_MODIFIED),
+                        user_agent: String::new(),
                     });
                 }
             }
@@ -60,6 +135,7 @@ pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult, Downlo
         supports_range,
         etag: header_string(&headers, ETAG),
         last_modified: header_string(&headers, LAST_MODIFIED),
+        user_agent: String::new(),
     })
 }
 
@@ -271,5 +347,71 @@ mod tests {
             "my file.zip"
         );
         assert_eq!(extract_filename(None, "https://example.com/"), "download.bin");
+    }
+
+    #[test]
+    fn ua_candidates_have_fallback_and_dedupe() {
+        let c = candidate_user_agents(Some("CustomUA/1"));
+        assert_eq!(c[0], "CustomUA/1");
+        assert!(c.iter().any(|u| u.contains("CDM/")));
+        assert!(c.iter().any(|u| u == BROWSER_FALLBACK_UA));
+        let c = candidate_user_agents(Some(BROWSER_FALLBACK_UA));
+        assert_eq!(c.iter().filter(|u| u.as_str() == BROWSER_FALLBACK_UA).count(), 1);
+        assert_eq!(c.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn probe_retries_ua_and_sends_referer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let allowed = req.contains("mozilla/5.0")
+                    && req.contains("referer: https://example.com/page");
+                let resp = if allowed {
+                    "HTTP/1.1 206 Partial Content
+Content-Range: bytes 0-0/4
+Content-Length: 1
+Connection: close
+
+x"
+                } else {
+                    "HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = Client::builder()
+            .user_agent("CDM/test")
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/file.bin");
+        // UA dari ekstensi ditolak server => fallback UA browser + Referer lolos.
+        let res = probe_url(
+            &client,
+            &url,
+            Some("SomeExtensionUA/1"),
+            Some("https://example.com/page"),
+        )
+        .await
+        .unwrap();
+        assert!(res.supports_range);
+        assert_eq!(res.total_bytes, Some(4));
+        assert!(res.user_agent.contains("Mozilla/5.0"));
+        assert_eq!(res.filename, "file.bin");
+
+        server.abort();
     }
 }
