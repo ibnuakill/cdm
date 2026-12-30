@@ -37,4 +37,7 @@ pub enum DownloadError {
 
     #[error("Server minta tunggu: {0} detik")]
     RetryAfter(u64),
+
+    #[error("Tidak didukung: {0}")]
+    Unsupported(String),
 }

@@ -85,6 +85,9 @@ pub struct DownloadTask {
     /// URL mirror/cadangan; dicoba berurutan bila sumber utama gagal.
     #[serde(default)]
     pub mirrors: Vec<String>,
+    /// Jumlah segmen HLS yang sudah selesai diunduh (untuk resume).
+    #[serde(default)]
+    pub hls_segments_done: usize,
 }
 
 impl DownloadTask {
@@ -109,6 +112,7 @@ impl DownloadTask {
             user_agent: None,
             referrer: None,
             mirrors: Vec::new(),
+            hls_segments_done: 0,
         }
     }
 

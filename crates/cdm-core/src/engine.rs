@@ -376,7 +376,7 @@ impl DownloadManager {
 }
 
 /// Client per-task: UA yang berhasil di probe + Referer halaman asal.
-fn build_task_client(user_agent: &str, referrer: Option<&str>) -> Client {
+pub(crate) fn build_task_client(user_agent: &str, referrer: Option<&str>) -> Client {
     use reqwest::header::{HeaderMap, HeaderValue, REFERER};
     let mut default_headers = HeaderMap::new();
     if let Some(r) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
@@ -514,6 +514,9 @@ async fn run_task_single(
 ) -> Result<(), DownloadError> {
     if *cancel_rx.borrow() {
         return Err(DownloadError::Paused);
+    }
+    if crate::hls::is_hls_url(&task.url) {
+        return crate::hls::download_hls(task, event_tx, cancel_rx).await;
     }
 
     task.status = DownloadStatus::Probing;
@@ -1243,7 +1246,8 @@ fn is_retryable(err: &DownloadError) -> bool {
         | DownloadError::FileChanged(_)
         | DownloadError::BadRange(_)
         | DownloadError::RangeIgnored(_)
-        | DownloadError::ChecksumMismatch(_) => false,
+        | DownloadError::ChecksumMismatch(_)
+        | DownloadError::Unsupported(_) => false,
     }
 }
 
@@ -1454,6 +1458,96 @@ mod tests {
         assert_eq!(outcome, Ok(()));
         let data = fs::read(&dest).await.unwrap();
         assert_eq!(data, BODY);
+        let _ = fs::remove_dir_all(&dir).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hls_vod_master_playlist_downloads_to_ts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body: &[u8] = match path {
+                        "/master.m3u8" => {
+                            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nhigh.m3u8\n"
+                        }
+                        "/high.m3u8" => {
+                            b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\ns0.ts\n#EXTINF:4.0,\ns1.ts\n#EXTINF:4.0,\ns2.ts\n#EXT-X-ENDLIST\n"
+                        }
+                        "/s0.ts" => b"AAA",
+                        "/s1.ts" => b"BBBB",
+                        "/s2.ts" => b"CC",
+                        _ => b"not found",
+                    };
+                    let status = if path == "/master.m3u8"
+                        || path == "/high.m3u8"
+                        || path.ends_with(".ts")
+                    {
+                        "200 OK"
+                    } else {
+                        "404 Not Found"
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let manager = DownloadManager::new(EngineConfig::default());
+        let dir = std::env::temp_dir().join(format!("cdm-hls-test-{}", Uuid::new_v4()));
+        let dest = dir.join("stream.m3u8");
+        let mut task = DownloadTask::new(
+            format!("http://{addr}/master.m3u8"),
+            "stream.m3u8",
+            dest.clone(),
+        );
+        task.connections = 1;
+        let mut rx = manager.subscribe();
+        manager.start(task).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(DownloadEvent::Completed { .. }) => break Ok(()),
+                    Ok(DownloadEvent::Failed { error, .. }) => break Err(error),
+                    Ok(_) => {}
+                    Err(_) => break Err("event stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("download timed out");
+        assert_eq!(outcome, Ok(()));
+        let out = dir.join("stream.ts");
+        let data = fs::read(&out).await.unwrap();
+        assert_eq!(data, b"AAABBBBCC");
         let _ = fs::remove_dir_all(&dir).await;
         server.abort();
     }

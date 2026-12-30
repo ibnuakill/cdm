@@ -2586,6 +2586,18 @@ impl CdmApp {
         match event {
             DownloadEvent::Started { id, filename, total_bytes } => {
                 if let Some(item) = self.tasks.iter_mut().find(|i| i.task.id == id) {
+                    if item.task.filename != filename {
+                        let dir = item
+                            .task
+                            .save_dir
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| item.task.destination.parent().map(|p| p.to_path_buf()));
+                        if let Some(dir) = dir {
+                            item.task.destination = dir.join(&filename);
+                        }
+                    }
                     item.task.filename = filename;
                     item.task.total_bytes = total_bytes;
                     item.task.status = DownloadStatus::Downloading;

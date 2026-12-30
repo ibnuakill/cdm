@@ -1,6 +1,7 @@
 pub mod checksum;
 pub mod engine;
 pub mod error;
+pub mod hls;
 pub mod model;
 pub mod probe;
 pub mod store;
