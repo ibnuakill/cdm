@@ -454,6 +454,64 @@ async fn run_task(
     limiter: &Arc<SpeedLimiter>,
     host_limiters: &Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
 ) -> Result<(), DownloadError> {
+    let original_url = task.url.clone();
+    let mirrors = std::mem::take(&mut task.mirrors);
+    let mut candidates = vec![original_url.clone()];
+    for m in &mirrors {
+        let m = m.trim();
+        if !m.is_empty() && !candidates.iter().any(|c| c == m) {
+            candidates.push(m.to_string());
+        }
+    }
+    let mut last_err: Option<DownloadError> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            task.url = original_url;
+            task.mirrors = mirrors;
+            return Err(DownloadError::Paused);
+        }
+        task.url = cand.clone();
+        match run_task_single(
+            client,
+            task,
+            event_tx,
+            cancel_rx.clone(),
+            limiter,
+            host_limiters,
+        )
+        .await
+        {
+            Ok(()) => {
+                task.url = original_url;
+                task.mirrors = mirrors;
+                return Ok(());
+            }
+            Err(DownloadError::Paused) => {
+                task.url = original_url;
+                task.mirrors = mirrors;
+                return Err(DownloadError::Paused);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if idx + 1 < candidates.len() {
+                    task.status = DownloadStatus::Probing;
+                }
+            }
+        }
+    }
+    task.url = original_url;
+    task.mirrors = mirrors;
+    Err(last_err.unwrap_or(DownloadError::Paused))
+}
+
+async fn run_task_single(
+    client: &Client,
+    task: &mut DownloadTask,
+    event_tx: &broadcast::Sender<DownloadEvent>,
+    cancel_rx: watch::Receiver<bool>,
+    limiter: &Arc<SpeedLimiter>,
+    host_limiters: &Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
+) -> Result<(), DownloadError> {
     if *cancel_rx.borrow() {
         return Err(DownloadError::Paused);
     }
@@ -1398,6 +1456,83 @@ mod tests {
         assert_eq!(data, BODY);
         let _ = fs::remove_dir_all(&dir).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn mirror_fallback_downloads_from_second_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const BODY: &[u8] = b"mirror-body-data";
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad.local_addr().unwrap();
+        let bad_server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = bad.accept().await {
+                let mut tmp = [0u8; 1024];
+                let _ = sock.read(&mut tmp).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let good_server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = good.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(BODY).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let manager = DownloadManager::new(EngineConfig::default());
+        let dir = std::env::temp_dir().join(format!("cdm-mirror-test-{}", Uuid::new_v4()));
+        let dest = dir.join("mirror.bin");
+        let mut task = DownloadTask::new(
+            format!("http://{bad_addr}/mirror.bin"),
+            "mirror.bin",
+            dest.clone(),
+        );
+        task.connections = 1;
+        task.mirrors = vec![format!("http://{good_addr}/mirror.bin")];
+
+        let mut rx = manager.subscribe();
+        manager.start(task).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(DownloadEvent::Completed { .. }) => break Ok(()),
+                    Ok(DownloadEvent::Failed { error, .. }) => break Err(error),
+                    Ok(_) => {}
+                    Err(_) => break Err("event stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("download timed out");
+        assert_eq!(outcome, Ok(()));
+        let data = fs::read(&dest).await.unwrap();
+        assert_eq!(data, BODY);
+        let _ = fs::remove_dir_all(&dir).await;
+        bad_server.abort();
+        good_server.abort();
     }
 
     #[tokio::test]

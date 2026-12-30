@@ -352,6 +352,8 @@ struct InfoDialog {
     etag: Option<String>,
     last_modified: Option<String>,
     server_checksum: Option<String>,
+    /// Mirror URL opsional (dipisah spasi).
+    mirrors: String,
 }
 
 #[derive(Debug, Clone)]
@@ -512,6 +514,7 @@ enum Message {
     InfoCategoryChanged(FileCategory),
     InfoRememberToggled(bool),
     InfoDescriptionChanged(String),
+    InfoMirrorsChanged(String),
     InfoPickFolder,
     InfoProbe(InfoProbeOutcome),
     InfoStart,
@@ -681,6 +684,7 @@ impl CdmApp {
             etag: None,
             last_modified: None,
             server_checksum: None,
+            mirrors: String::new(),
             filename_touched,
             pending_start: false,
             itag,
@@ -745,7 +749,7 @@ impl CdmApp {
 
     fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
         let save_dir = self.save_dir_input.trim().to_string();
-        self.enqueue_download_to(url, custom_filename, save_dir, None, None, None, None)
+        self.enqueue_download_to(url, custom_filename, save_dir, None, None, None, None, Vec::new())
     }
 
     fn enqueue_download_to(
@@ -757,6 +761,7 @@ impl CdmApp {
         itag: Option<u32>,
         user_agent: Option<String>,
         referrer: Option<String>,
+        mirrors: Vec<String>,
     ) -> Task<Message> {
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
@@ -769,6 +774,7 @@ impl CdmApp {
         task.itag = itag;
         task.user_agent = user_agent;
         task.referrer = referrer;
+        task.mirrors = mirrors;
 
         // Cegah entri ganda untuk URL yang masih aktif/antre.
         if let Some(existing) = self.tasks.iter().find(|i| {
@@ -838,6 +844,7 @@ impl CdmApp {
         itag: Option<u32>,
         user_agent: Option<String>,
         referrer: Option<String>,
+        mirrors: Vec<String>,
     ) -> Task<Message> {
         let filename = custom_filename
             .map(|f| sanitize_filename(&f))
@@ -850,6 +857,7 @@ impl CdmApp {
         task.itag = itag;
         task.user_agent = user_agent;
         task.referrer = referrer;
+        task.mirrors = mirrors;
         task.status = DownloadStatus::Queued;
         self.tasks.insert(0, DownloadItem { task, speed_bps: 0, is_torrent: false, upload_bps: 0, peers: 0 });
         self.persist_tasks()
@@ -1144,6 +1152,7 @@ impl CdmApp {
                         None,
                         None,
                         None,
+                        Vec::new(),
                     ));
                 }
                 self.status_message = Some((
@@ -1920,6 +1929,10 @@ impl CdmApp {
                 if let Some(d) = self.info.as_mut() { d.description = v; }
                 Task::none()
             }
+            Message::InfoMirrorsChanged(v) => {
+                if let Some(d) = self.info.as_mut() { d.mirrors = v; }
+                Task::none()
+            }
             Message::InfoPickFolder => {
                 let start = self.info.as_ref().map(|d| d.save_dir.clone());
                 let picked = disk::pick_folder("Pilih folder simpan", start.as_deref());
@@ -1991,6 +2004,12 @@ impl CdmApp {
                 self.save_dir_input = save_dir.clone();
                 self.info = None;
                 let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
+                let mirrors: Vec<String> = d
+                    .mirrors
+                    .split_whitespace()
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .map(str::to_string)
+                    .collect();
                 self.enqueue_download_to(
                     url,
                     Some(filename),
@@ -1999,6 +2018,7 @@ impl CdmApp {
                     d.itag,
                     d.user_agent,
                     d.referrer,
+                    mirrors,
                 )
             }
             Message::InfoLater => {
@@ -2017,6 +2037,12 @@ impl CdmApp {
                 let save_dir = d.save_dir.trim().to_string();
                 self.info = None;
                 let desc = if d.description.trim().is_empty() { None } else { Some(d.description.trim().to_string()) };
+                let mirrors: Vec<String> = d
+                    .mirrors
+                    .split_whitespace()
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .map(str::to_string)
+                    .collect();
                 self.enqueue_download_to_queued(
                     url,
                     Some(filename),
@@ -2025,6 +2051,7 @@ impl CdmApp {
                     d.itag,
                     d.user_agent,
                     d.referrer,
+                    mirrors,
                 )
             }
             Message::InfoCancel => { self.info = None; Task::none() }
@@ -2978,6 +3005,12 @@ impl CdmApp {
             label("Description"),
             text_input("(opsional)", &d.description)
                 .on_input(Message::InfoDescriptionChanged)
+                .padding([6, 8])
+                .size(12)
+            .style(theme::text_input_style),
+            label("Mirror URL (opsional, pisahkan spasi)"),
+            text_input("https://mirror.example/file.bin", &d.mirrors)
+                .on_input(Message::InfoMirrorsChanged)
                 .padding([6, 8])
                 .size(12)
             .style(theme::text_input_style),

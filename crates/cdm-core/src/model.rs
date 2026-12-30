@@ -82,6 +82,9 @@ pub struct DownloadTask {
     /// Halaman asal (Referer) yang dikirim ekstensi, untuk server anti-hotlink.
     #[serde(default)]
     pub referrer: Option<String>,
+    /// URL mirror/cadangan; dicoba berurutan bila sumber utama gagal.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl DownloadTask {
@@ -105,6 +108,7 @@ impl DownloadTask {
             expected_checksum: None,
             user_agent: None,
             referrer: None,
+            mirrors: Vec::new(),
         }
     }
 
