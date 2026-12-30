@@ -187,15 +187,47 @@ pub async fn download_hls(
     }
 
     let lower = task.filename.to_ascii_lowercase();
-    if lower.is_empty() || lower.ends_with(".m3u8") {
-        let ext = if media.map.is_some() { "mp4" } else { "ts" };
+    let ext = if lower.is_empty() || lower.ends_with(".m3u8") {
+        Some(if media.map.is_some() { "mp4" } else { "ts" })
+    } else {
+        None
+    };
+    download_plan(
+        task,
+        &client,
+        media.map.as_ref(),
+        &media.segments,
+        ext,
+        event_tx,
+        cancel_rx,
+    )
+    .await
+}
+
+/// Unduh init (opsional) lalu semua segmen secara berurutan ke `task.destination`.
+pub(crate) async fn download_plan(
+    task: &mut DownloadTask,
+    client: &reqwest::Client,
+    init: Option<&Url>,
+    segments: &[Url],
+    output_ext: Option<&str>,
+    event_tx: &tokio::sync::broadcast::Sender<DownloadEvent>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(), DownloadError> {
+    if *cancel_rx.borrow() {
+        return Err(DownloadError::Paused);
+    }
+    if segments.is_empty() {
+        return Err(DownloadError::ShortBody("playlist kosong".into()));
+    }
+    if let Some(ext) = output_ext {
         let stem = if task.filename.is_empty() {
             "video"
         } else {
-            task.filename
-                .strip_suffix(".m3u8")
-                .or_else(|| task.filename.strip_suffix(".M3U8"))
-                .unwrap_or(&task.filename)
+            match task.filename.rfind('.') {
+                Some(dot) => &task.filename[..dot],
+                None => task.filename.as_str(),
+            }
         };
         let base_name = if stem.is_empty() { "video" } else { stem };
         task.filename = format!("{base_name}.{ext}");
@@ -214,7 +246,7 @@ pub async fn download_hls(
 
     let part_path = task.part_path();
     let part_exists = matches!(fs::metadata(&part_path).await, Ok(m) if m.len() > 0);
-    if !part_exists || task.hls_segments_done > media.segments.len() {
+    if !part_exists || task.hls_segments_done > segments.len() {
         task.hls_segments_done = 0;
         task.downloaded_bytes = 0;
         let _ = fs::remove_file(&part_path).await;
@@ -236,9 +268,9 @@ pub async fn download_hls(
     };
     task.downloaded_bytes = written;
 
-    if let Some(map_url) = media.map.as_ref() {
+    if let Some(init_url) = init {
         if task.hls_segments_done == 0 && written == 0 {
-            let resp = client.get(map_url.clone()).send().await?;
+            let resp = client.get(init_url.clone()).send().await?;
             if !resp.status().is_success() {
                 return Err(DownloadError::UnexpectedStatus(resp.status()));
             }
@@ -256,16 +288,16 @@ pub async fn download_hls(
 
     let mut last_emit = Instant::now();
     let mut last_bytes = written;
-    for idx in task.hls_segments_done..media.segments.len() {
+    for idx in task.hls_segments_done..segments.len() {
         if *cancel_rx.borrow() {
             task.downloaded_bytes = written;
             task.total_bytes = Some(written);
             return Err(DownloadError::Paused);
         }
-        let seg_url = media.segments[idx].clone();
+        let seg_url = segments[idx].clone();
         let mut attempt = 0u32;
         loop {
-            match fetch_segment_to_tmp(&client, &seg_url, &tmp_path, &cancel_rx).await {
+            match fetch_segment_to_tmp(client, &seg_url, &tmp_path, &cancel_rx).await {
                 Ok(len) => {
                     let data = fs::read(&tmp_path).await?;
                     let mut f = OpenOptions::new()

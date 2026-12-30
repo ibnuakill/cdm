@@ -518,6 +518,9 @@ async fn run_task_single(
     if crate::hls::is_hls_url(&task.url) {
         return crate::hls::download_hls(task, event_tx, cancel_rx).await;
     }
+    if crate::dash::is_dash_url(&task.url) {
+        return crate::dash::download_dash(task, event_tx, cancel_rx).await;
+    }
 
     task.status = DownloadStatus::Probing;
     // URL YouTube di-resolve dulu ke tautan media langsung (googlevideo).
@@ -1458,6 +1461,99 @@ mod tests {
         assert_eq!(outcome, Ok(()));
         let data = fs::read(&dest).await.unwrap();
         assert_eq!(data, BODY);
+        let _ = fs::remove_dir_all(&dir).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dash_vod_segment_template_downloads_with_init() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const MPD: &str = r#"<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v1" bandwidth="1000000" mimeType="video/mp4">
+        <BaseURL>video/</BaseURL>
+        <SegmentTemplate timescale="1000" initialization="init-$RepresentationID$.mp4" media="chunk-$Number$-$Time$.m4s" startNumber="1">
+          <SegmentTimeline>
+            <S t="0" d="4000"/>
+            <S t="4000" d="4000"/>
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body: &[u8] = match path {
+                        "/stream.mpd" => MPD.as_bytes(),
+                        "/video/init-v1.mp4" => b"INIT",
+                        "/video/chunk-1-0.m4s" => b"C1",
+                        "/video/chunk-2-4000.m4s" => b"C2",
+                        _ => b"",
+                    };
+                    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let manager = DownloadManager::new(EngineConfig::default());
+        let dir = std::env::temp_dir().join(format!("cdm-dash-test-{}", Uuid::new_v4()));
+        let dest = dir.join("stream.mpd");
+        let mut task = DownloadTask::new(
+            format!("http://{addr}/stream.mpd"),
+            "stream.mpd",
+            dest.clone(),
+        );
+        task.connections = 1;
+        let mut rx = manager.subscribe();
+        manager.start(task).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(DownloadEvent::Completed { .. }) => break Ok(()),
+                    Ok(DownloadEvent::Failed { error, .. }) => break Err(error),
+                    Ok(_) => {}
+                    Err(_) => break Err("event stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("download timed out");
+        assert_eq!(outcome, Ok(()));
+        let data = fs::read(dir.join("stream.mp4")).await.unwrap();
+        assert_eq!(data, b"INITC1C2");
         let _ = fs::remove_dir_all(&dir).await;
         server.abort();
     }

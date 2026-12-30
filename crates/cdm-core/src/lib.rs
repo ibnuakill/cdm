@@ -1,4 +1,5 @@
 pub mod checksum;
+pub mod dash;
 pub mod engine;
 pub mod error;
 pub mod hls;
