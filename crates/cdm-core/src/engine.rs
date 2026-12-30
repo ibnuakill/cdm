@@ -6,7 +6,7 @@ use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::{self, OpenOptions};
@@ -481,7 +481,10 @@ async fn run_task(
     if use_multipart {
         let total = total_known.unwrap_or(0);
         if !segments_valid(&task.segments, total) {
-            task.segments = build_segments(total, task.connections);
+            // 4x jumlah koneksi: antrean dinamis, koneksi cepat menyerap porsi
+            // koneksi yang lambat/macet.
+            let seg_count = (u16::from(task.connections) * 4).clamp(2, 255) as u8;
+            task.segments = build_segments(total, seg_count);
         }
         // Validasi .cdmpart sebelum resume: kalau hilang/terpotong, jangan
         // biarkan set_len(total) membuat file sparse berisi nol yang terlihat selesai.
@@ -525,6 +528,7 @@ async fn run_task(
             &probe.final_url,
             &part_path,
             total_known.unwrap_or(0),
+            task.connections,
             &mut task.segments,
             &seg_counters,
             &downloaded_counter,
@@ -621,12 +625,20 @@ async fn run_task(
     Ok(())
 }
 
+struct QueueSlot {
+    start: u64,
+    end: u64,
+    idx: usize,
+    counter: Arc<AtomicU64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_multipart(
     client: &Client,
     url: &str,
     part_path: &Path,
     total_bytes: u64,
+    workers: u8,
     segments: &mut [Segment],
     seg_counters: &[Arc<AtomicU64>],
     counter: &Arc<AtomicU64>,
@@ -644,16 +656,35 @@ async fn download_multipart(
     file.set_len(total_bytes).await?;
     drop(file);
 
+    // Antrean kerja dinamis: tiap worker mengambil potongan berikutnya yang
+    // belum selesai. Karena segmen dipecah 4x jumlah koneksi, koneksi yang
+    // lebih cepat otomatis menyerap porsi koneksi yang lambat/macet.
+    let slots: Arc<Vec<QueueSlot>> = Arc::new(
+        segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_complete())
+            .map(|(idx, s)| QueueSlot {
+                start: s.start,
+                end: s.end,
+                idx,
+                counter: Arc::clone(&seg_counters[idx]),
+            })
+            .collect(),
+    );
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let next_slot = Arc::new(AtomicUsize::new(0));
+    let worker_count = usize::from(workers.max(1)).min(slots.len());
     let mut join_set = JoinSet::new();
-    for (idx, seg) in segments.iter().enumerate() {
-        if seg.is_complete() {
-            continue;
-        }
+
+    for _ in 0..worker_count {
         let client = client.clone();
         let url = url.to_string();
         let path = part_path.to_path_buf();
-        let seg_clone = seg.clone();
-        let seg_counter = Arc::clone(&seg_counters[idx]);
+        let slots = Arc::clone(&slots);
+        let next_slot = Arc::clone(&next_slot);
         let total_counter = Arc::clone(counter);
         let mut cancel_rx = cancel_rx.clone();
         let limiter = Arc::clone(limiter);
@@ -661,47 +692,68 @@ async fn download_multipart(
         let validator = validator.map(str::to_string);
 
         join_set.spawn(async move {
-            let mut attempt: u32 = 0;
             loop {
-                let attempt_seg = Segment {
-                    index: seg_clone.index,
-                    start: seg_clone.start,
-                    end: seg_clone.end,
-                    downloaded: seg_counter.load(Ordering::Relaxed),
+                let slot_i = next_slot.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(slot_i) else {
+                    return Ok(());
                 };
-                let res = download_segment(
-                    &client,
-                    &url,
-                    &path,
-                    attempt_seg,
-                    &seg_counter,
-                    &total_counter,
-                    &mut cancel_rx,
-                    &limiter,
-                    &host_limiter,
-                    validator.as_deref(),
-                    total_bytes,
-                )
-                .await;
-
-                match res {
-                    Ok(()) => return Ok(()),
-                    Err(err) if is_retryable(&err) && attempt < MAX_RETRIES => {
-                        let delay = match &err {
-                            DownloadError::RetryAfter(s) => Duration::from_secs((*s).min(60)),
-                            _ => retry_delay(attempt),
-                        };
-                        attempt += 1;
-                        tokio::select! {
-                            _ = tokio::time::sleep(delay) => {}
-                            _ = cancel_rx.changed() => {
-                                if *cancel_rx.borrow() {
-                                    return Err(DownloadError::Paused);
+                let mut attempt: u32 = 0;
+                loop {
+                    if *cancel_rx.borrow() {
+                        return Err(DownloadError::Paused);
+                    }
+                    let downloaded = slot.counter.load(Ordering::Relaxed);
+                    if slot.start + downloaded > slot.end {
+                        break;
+                    }
+                    let attempt_seg = Segment {
+                        index: slot.idx as u8,
+                        start: slot.start,
+                        end: slot.end,
+                        downloaded,
+                    };
+                    let res = download_segment(
+                        &client,
+                        &url,
+                        &path,
+                        attempt_seg,
+                        &slot.counter,
+                        &total_counter,
+                        &mut cancel_rx,
+                        &limiter,
+                        &host_limiter,
+                        validator.as_deref(),
+                        total_bytes,
+                    )
+                    .await;
+                    let res = match res {
+                        Ok(()) if slot.start + slot.counter.load(Ordering::Relaxed) <= slot.end => {
+                            // Body habis sebelum segmen penuh: putus, retry.
+                            Err(DownloadError::ShortBody(format!("segmen {}", slot.idx)))
+                        }
+                        other => other,
+                    };
+                    match res {
+                        Ok(()) => break,
+                        Err(err) if is_retryable(&err) && attempt < MAX_RETRIES => {
+                            let delay = match &err {
+                                DownloadError::RetryAfter(s) => {
+                                    Duration::from_secs((*s).min(60))
+                                }
+                                _ => retry_delay(attempt),
+                            };
+                            attempt += 1;
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => {}
+                                _ = cancel_rx.changed() => {
+                                    if *cancel_rx.borrow() {
+                                        return Err(DownloadError::Paused);
+                                    }
                                 }
                             }
                         }
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
                 }
             }
         });
@@ -1281,6 +1333,102 @@ mod tests {
         assert_eq!(outcome, Ok(()));
         let data = fs::read(&dest).await.unwrap();
         assert_eq!(data, BODY);
+        let _ = fs::remove_dir_all(&dir).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_dynamic_queue_downloads_correctly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = Arc::clone(&body);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = Arc::clone(&body_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let lower = text.to_ascii_lowercase();
+                    let mut start = 0usize;
+                    let mut end = body.len() - 1;
+                    let mut ranged = false;
+                    if let Some(pos) = lower.find("range: bytes=") {
+                        let spec = text[pos + "range: bytes=".len()..]
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if let Some((a, b)) = spec.split_once('-') {
+                            if let Ok(s) = a.trim().parse::<usize>() {
+                                start = s.min(body.len() - 1);
+                                if let Ok(e) = b.trim().parse::<usize>() {
+                                    end = e.min(body.len() - 1);
+                                }
+                                ranged = true;
+                            }
+                        }
+                    }
+                    let head = if ranged {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            end - start + 1
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    };
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body[start..=end]).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let manager = DownloadManager::new(EngineConfig::default());
+        let dir = std::env::temp_dir().join(format!("cdm-queue-test-{}", Uuid::new_v4()));
+        let dest = dir.join("queue.bin");
+        let mut task = DownloadTask::new(format!("http://{addr}/queue.bin"), "queue.bin", dest.clone());
+        task.connections = 4;
+
+        let mut rx = manager.subscribe();
+        manager.start(task).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match rx.recv().await {
+                    Ok(DownloadEvent::Completed { .. }) => break Ok(()),
+                    Ok(DownloadEvent::Failed { error, .. }) => break Err(error),
+                    Ok(_) => {}
+                    Err(_) => break Err("event stream closed".to_string()),
+                }
+            }
+        })
+        .await
+        .expect("download timed out");
+        assert_eq!(outcome, Ok(()));
+        let data = fs::read(&dest).await.unwrap();
+        assert_eq!(data.len(), body.len());
+        assert!(data == *body);
         let _ = fs::remove_dir_all(&dir).await;
         server.abort();
     }

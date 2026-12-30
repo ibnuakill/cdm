@@ -346,6 +346,9 @@ struct InfoDialog {
     user_agent: Option<String>,
     /// Halaman asal (Referer) dari ekstensi.
     referrer: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    server_checksum: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -671,6 +674,9 @@ impl CdmApp {
             probing: true,
             error: None,
             probed_url: String::new(),
+            etag: None,
+            last_modified: None,
+            server_checksum: None,
             filename_touched,
             pending_start: false,
             itag,
@@ -1914,6 +1920,9 @@ impl CdmApp {
                             d.probed_url = probe.final_url;
                             d.size = probe.total_bytes;
                             d.supports_range = probe.supports_range;
+                            d.etag = probe.etag;
+                            d.last_modified = probe.last_modified;
+                            d.server_checksum = probe.server_checksum;
                             d.user_agent = Some(probe.user_agent);
                             if !d.filename_touched && !probe.filename.is_empty() {
                                 d.filename = probe.filename;
@@ -2911,6 +2920,28 @@ impl CdmApp {
             ))
             .size(11)
             .color(theme::TEXT_DIM()),
+            {
+                let mut info_lines: Vec<String> = Vec::new();
+                if let Some(v) = d.etag.as_deref() {
+                    info_lines.push(format!("ETag: {}", truncate_text(v, 44)));
+                }
+                if let Some(v) = d.last_modified.as_deref() {
+                    info_lines.push(format!("Last-Modified: {}", truncate_text(v, 36)));
+                }
+                if let Some(v) = d.server_checksum.as_deref() {
+                    info_lines.push(format!("Checksum: {}", truncate_text(v, 46)));
+                }
+                if !d.probed_url.is_empty() && d.probed_url != d.url.trim() {
+                    info_lines.push(format!("URL akhir: {}", truncate_text(&d.probed_url, 48)));
+                }
+                column(
+                    info_lines
+                        .into_iter()
+                        .map(|line| text(line).size(10).color(theme::TEXT_DIM()).into())
+                        .collect::<Vec<Element<'_, Message>>>(),
+                )
+                .spacing(2)
+            },
         ]
         .spacing(6)
         .width(Length::FillPortion(3));
@@ -3225,7 +3256,7 @@ impl CdmApp {
             theme::ICON_BLUE(),
             theme::TEXT_DIM(),
         );
-        let mut items = row![
+        let items = row![
             btn("\u{e145}", "Add URL", c_add, Some(Message::ToggleAddBar)),
             btn("\u{e896}", "Add Torrent", c_tools, Some(Message::ToggleAddTorrent)),
             btn("\u{e037}", "Resume", c_gray, if has_paused { Some(Message::ResumeAll) } else { None }),
@@ -3254,9 +3285,6 @@ impl CdmApp {
         ]
         .spacing(0)
         .align_y(Alignment::Center);
-
-        // Preview button harus membuka dialog, bukan menutup: perbaiki di sini.
-        items = items;
 
         let toolbar_scroll = scrollable(items)
             .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3)))
