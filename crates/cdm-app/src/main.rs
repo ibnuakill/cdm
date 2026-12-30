@@ -10,7 +10,10 @@ mod preview;
 mod scheduler;
 mod theme;
 
-use cdm_core::store::{default_state_path, load_config_sync, load_tasks, save_config_sync, save_tasks, AppConfig};
+use cdm_core::store::{
+    default_state_path, load_config_sync, load_tasks, save_config_sync, save_tasks, AppConfig,
+    SiteRule,
+};
 use cdm_core::ProbeResult;
 use cdm_core::{DownloadEvent, DownloadManager, DownloadStatus, DownloadTask, EngineConfig};
 use cdm_ipc::AddDownloadRequest;
@@ -586,6 +589,7 @@ impl CdmApp {
         let engine_config = EngineConfig {
             max_concurrent_downloads: config.max_concurrent.unwrap_or(3).max(1),
             speed_limit_bps: config.speed_limit_bps,
+            site_rules: config.site_rules.clone(),
         };
         let initial_speed_limit = SpeedLimitOption::from_bps(config.speed_limit_bps);
         (
@@ -1844,6 +1848,21 @@ impl CdmApp {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                self.options.site_rules = self
+                    .config
+                    .site_rules
+                    .iter()
+                    .map(|(host, rule)| {
+                        (
+                            host.clone(),
+                            rule.user_agent.clone().unwrap_or_default(),
+                            rule.referrer.clone().unwrap_or_default(),
+                            rule.connections
+                                .map(|c| c.to_string())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect();
                 Task::none()
             }
             Message::OptionsMessage(msg) => self.handle_options_message(msg),
@@ -2305,6 +2324,33 @@ impl CdmApp {
                 }
                 Task::none()
             }
+            options::OptionsMessage::SiteRuleChanged(idx, field, value) => {
+                if let Some(row) = self.options.site_rules.get_mut(idx) {
+                    match field {
+                        0 => row.0 = value,
+                        1 => row.1 = value,
+                        2 => row.2 = value,
+                        3 => row.3 = value,
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            options::OptionsMessage::SiteRuleAdd => {
+                self.options.site_rules.push((
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ));
+                Task::none()
+            }
+            options::OptionsMessage::SiteRuleRemove(idx) => {
+                if idx < self.options.site_rules.len() {
+                    self.options.site_rules.remove(idx);
+                }
+                Task::none()
+            }
             options::OptionsMessage::Save => {
                 let maxc: usize = self.options.max_concurrent.trim().parse().unwrap_or(3).max(1);
                 self.config.max_concurrent = Some(maxc);
@@ -2321,6 +2367,29 @@ impl CdmApp {
                         self.config.category_dirs.insert(cat.clone(), dir.clone());
                     }
                 }
+                let mut rules = std::collections::HashMap::new();
+                for (host, ua, referrer, conn) in &self.options.site_rules {
+                    let host = host.trim().to_ascii_lowercase();
+                    if host.is_empty() {
+                        continue;
+                    }
+                    let ua = ua.trim();
+                    let referrer = referrer.trim();
+                    let connections = conn.trim().parse::<u8>().ok().map(|c| c.clamp(1, 16));
+                    if ua.is_empty() && referrer.is_empty() && connections.is_none() {
+                        continue;
+                    }
+                    rules.insert(
+                        host,
+                        SiteRule {
+                            user_agent: (!ua.is_empty()).then(|| ua.to_string()),
+                            referrer: (!referrer.is_empty()).then(|| referrer.to_string()),
+                            connections,
+                        },
+                    );
+                }
+                self.config.site_rules = rules;
+                self.manager.set_site_rules(self.config.site_rules.clone());
                 save_config_sync(&self.config);
                 self.options.open = false;
                 Task::none()

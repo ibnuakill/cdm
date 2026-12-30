@@ -48,6 +48,19 @@ pub struct AppConfig {
     /// Sort kolom tabel yang terakhir dipakai: (indeks kolom, naik?).
     #[serde(default)]
     pub sort: Option<(usize, bool)>,
+    /// Aturan khusus per-host (User-Agent, Referer, jumlah koneksi).
+    #[serde(default)]
+    pub site_rules: std::collections::HashMap<String, SiteRule>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SiteRule {
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub referrer: Option<String>,
+    #[serde(default)]
+    pub connections: Option<u8>,
 }
 
 pub fn load_config_sync() -> AppConfig {

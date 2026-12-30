@@ -29,6 +29,8 @@ const DEFAULT_MAX_CONCURRENT: usize = 3;
 pub struct EngineConfig {
     pub max_concurrent_downloads: usize,
     pub speed_limit_bps: Option<u64>,
+    /// Aturan per-host; host key di-lowercase saat dibaca.
+    pub site_rules: HashMap<String, crate::store::SiteRule>,
 }
 
 impl Default for EngineConfig {
@@ -36,6 +38,7 @@ impl Default for EngineConfig {
         Self {
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT,
             speed_limit_bps: None,
+            site_rules: HashMap::new(),
         }
     }
 }
@@ -182,6 +185,53 @@ fn host_key(url: &str) -> String {
         .unwrap_or_else(|| "default".to_string())
 }
 
+fn normalize_site_rules(
+    rules: HashMap<String, crate::store::SiteRule>,
+) -> HashMap<String, crate::store::SiteRule> {
+    rules
+        .into_iter()
+        .filter_map(|(host, rule)| {
+            let host = host.trim().to_ascii_lowercase();
+            if host.is_empty() {
+                None
+            } else {
+                Some((host, rule))
+            }
+        })
+        .collect()
+}
+
+fn apply_site_rule(task: &mut DownloadTask, rules: &HashMap<String, crate::store::SiteRule>) {
+    let Some(host) = reqwest::Url::parse(&task.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+    else {
+        return;
+    };
+    let Some(rule) = rules.get(&host) else {
+        return;
+    };
+    if let Some(ua) = rule
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        task.user_agent = Some(ua.to_string());
+    }
+    if let Some(referrer) = rule
+        .referrer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        task.referrer = Some(referrer.to_string());
+    }
+    if let Some(conn) = rule.connections {
+        task.connections = conn.clamp(1, 16);
+    }
+}
+
 fn host_limiter_for(
     map: &Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
     url: &str,
@@ -202,6 +252,7 @@ pub struct DownloadManager {
     queue_semaphore: Arc<Semaphore>,
     speed_limiter: Arc<SpeedLimiter>,
     host_limiters: Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
+    site_rules: Arc<std::sync::RwLock<HashMap<String, crate::store::SiteRule>>>,
 }
 
 impl Default for DownloadManager {
@@ -227,6 +278,7 @@ impl DownloadManager {
             queue_semaphore: Arc::new(Semaphore::new(permits)),
             speed_limiter: Arc::new(SpeedLimiter::new(config.speed_limit_bps)),
             host_limiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            site_rules: Arc::new(std::sync::RwLock::new(normalize_site_rules(config.site_rules))),
         }
     }
 
@@ -236,6 +288,13 @@ impl DownloadManager {
 
     pub fn set_speed_limit(&self, limit_bps: Option<u64>) {
         self.speed_limiter.set_limit(limit_bps);
+    }
+
+    /// Ganti aturan per-host (mis. setelah user menyimpan Options).
+    pub fn set_site_rules(&self, rules: HashMap<String, crate::store::SiteRule>) {
+        if let Ok(mut g) = self.site_rules.write() {
+            *g = normalize_site_rules(rules);
+        }
     }
 
     /// Memulai atau melanjutkan unduhan di background task Tokio dengan antrean semaphore.
@@ -248,6 +307,10 @@ impl DownloadManager {
                 return Ok(());
             }
             senders.insert(task.id, cancel_tx);
+        }
+
+        if let Ok(rules) = self.site_rules.read() {
+            apply_site_rule(&mut task, &rules);
         }
 
         let client = self.client.clone();
@@ -1335,6 +1398,41 @@ mod tests {
         assert_eq!(data, BODY);
         let _ = fs::remove_dir_all(&dir).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn site_rule_applies_to_matching_host() {
+        use crate::store::SiteRule;
+        let mut rules = HashMap::new();
+        rules.insert(
+            "example.com".to_string(),
+            SiteRule {
+                user_agent: Some("CustomUA/1".into()),
+                referrer: Some("https://ref.example/".into()),
+                connections: Some(32),
+            },
+        );
+        let rules = normalize_site_rules(rules);
+        let mut task = DownloadTask::new(
+            "https://EXAMPLE.com/file.bin",
+            "file.bin",
+            std::env::temp_dir().join("x.bin"),
+        );
+        apply_site_rule(&mut task, &rules);
+        assert_eq!(task.user_agent.as_deref(), Some("CustomUA/1"));
+        assert_eq!(task.referrer.as_deref(), Some("https://ref.example/"));
+        assert_eq!(task.connections, 16);
+
+        let mut other = DownloadTask::new(
+            "https://other.example/file.bin",
+            "file.bin",
+            std::env::temp_dir().join("x.bin"),
+        );
+        other.connections = 3;
+        apply_site_rule(&mut other, &rules);
+        assert!(other.user_agent.is_none());
+        assert!(other.referrer.is_none());
+        assert_eq!(other.connections, 3);
     }
 
     #[tokio::test]

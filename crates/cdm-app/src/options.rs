@@ -14,6 +14,8 @@ pub struct OptionsState {
     pub confirm_delete: bool,
     pub clipboard_watch: bool,
     pub category_dirs: Vec<(String, String)>,
+    /// (host, user_agent, referrer, connections)
+    pub site_rules: Vec<(String, String, String, String)>,
 }
 
 impl Default for OptionsState {
@@ -26,6 +28,7 @@ impl Default for OptionsState {
             confirm_delete: true,
             clipboard_watch: true,
             category_dirs: Vec::new(),
+            site_rules: Vec::new(),
         }
     }
 }
@@ -40,6 +43,9 @@ pub enum OptionsMessage {
     ConfirmDeleteToggled(bool),
     ClipboardWatched(bool),
     CategoryDirChanged(String, String),
+    SiteRuleChanged(usize, usize, String),
+    SiteRuleAdd,
+    SiteRuleRemove(usize),
     Save,
 }
 
@@ -105,6 +111,57 @@ impl OptionsState {
                 );
             }
         }
+
+        if !self.site_rules.is_empty() {
+            body = body.push(horizontal_rule(1));
+            body = body.push(label("Aturan per-host (User-Agent / Referer / koneksi)"));
+            for (i, (host, ua, referrer, conn)) in self.site_rules.iter().enumerate() {
+                body = body.push(
+                    column![
+                        row![
+                            text_input("host (contoh.com)", host)
+                                .on_input(move |v| OptionsMessage::SiteRuleChanged(i, 0, v))
+                                .padding([4, 6])
+                                .size(11)
+                                .width(Length::Fill)
+                                .style(theme::text_input_style),
+                            text_input("koneksi", conn)
+                                .on_input(move |v| OptionsMessage::SiteRuleChanged(i, 3, v))
+                                .padding([4, 6])
+                                .size(11)
+                                .width(Length::Fixed(64.0))
+                                .style(theme::text_input_style),
+                            button(text("X").size(11))
+                                .padding([4, 8])
+                                .on_press(OptionsMessage::SiteRuleRemove(i)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        row![
+                            text_input("User-Agent (opsional)", ua)
+                                .on_input(move |v| OptionsMessage::SiteRuleChanged(i, 1, v))
+                                .padding([4, 6])
+                                .size(11)
+                                .width(Length::Fill)
+                                .style(theme::text_input_style),
+                            text_input("Referer (opsional)", referrer)
+                                .on_input(move |v| OptionsMessage::SiteRuleChanged(i, 2, v))
+                                .padding([4, 6])
+                                .size(11)
+                                .width(Length::Fill)
+                                .style(theme::text_input_style),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(4),
+                );
+            }
+        }
+        body = body.push(
+            button(text("+ Tambah aturan host").size(11))
+                .padding([5, 10])
+                .on_press(OptionsMessage::SiteRuleAdd),
+        );
 
         body = body.push(
             row![
