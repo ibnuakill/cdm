@@ -94,15 +94,21 @@ fn icon(cp: &'static str, size: f32) -> iced::widget::Text<'static> {
 
 /// Ambil URL http(s) pertama dari teks (klip clipboard, file .url/.txt).
 fn find_first_url(text: &str) -> Option<String> {
+    find_all_urls(text).into_iter().next()
+}
+
+/// Ambil semua URL http(s) unik dari teks, urutan kemunculan dipertahankan.
+fn find_all_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for tok in text.split_whitespace() {
         if tok.starts_with("http://") || tok.starts_with("https://") {
             let trimmed = tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '"', '\'']);
-            if trimmed.len() > 10 {
-                return Some(trimmed.to_string());
+            if trimmed.len() > 10 && !out.iter().any(|u| u == trimmed) {
+                out.push(trimmed.to_string());
             }
         }
     }
-    None
+    out
 }
 
 /// Kunci sortir baris tabel: (angka, teks) agar semua kolom bisa dibandingkan.
@@ -350,10 +356,25 @@ struct InfoProbeOutcome {
 
 #[derive(Debug, Clone)]
 struct DeleteConfirm {
-    id: Uuid,
+    /// Satu atau beberapa task yang akan dihapus (multi-select / semua selesai).
+    ids: Vec<Uuid>,
     name: String,
     path: PathBuf,
     has_file: bool,
+}
+
+/// Modal clipboard multi-link: daftar URL dengan centang.
+#[derive(Debug, Clone)]
+struct ClipGrab {
+    urls: Vec<(String, bool)>,
+}
+
+/// Dialog rename/move untuk task selesai atau yang masih antre.
+#[derive(Debug, Clone)]
+struct RenameDialog {
+    id: Uuid,
+    filename: String,
+    save_dir: String,
 }
 
 struct CdmApp {
@@ -400,6 +421,14 @@ struct CdmApp {
     cursor: iced::Point,
     /// Menu konteks aktif: (baris target, posisi). `None` = area kosong tabel.
     context_menu: Option<(Option<Uuid>, iced::Point)>,
+    /// Multi-select baris (Ctrl+klik toggle, Shift+klik rentang).
+    multi_select: std::collections::HashSet<Uuid>,
+    select_anchor: Option<Uuid>,
+    modifiers: iced::keyboard::Modifiers,
+    /// Modal clipboard multi-link.
+    clip_grab: Option<ClipGrab>,
+    /// Dialog rename/move.
+    rename: Option<RenameDialog>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,13 +512,26 @@ enum Message {
     InfoLater,
     InfoCancel,
     ToggleAutostart(bool),
-    DeleteHistoryOnly(Uuid),
-    DeleteWithFile(Uuid),
+    DeleteHistoryOnly,
+    DeleteWithFile,
     DeleteCancel,
     CursorMoved(iced::Point),
     OpenContext(Option<Uuid>, iced::Point),
     CloseContext,
     ContextAction(ContextAction, Option<Uuid>),
+    ModifiersChanged(iced::keyboard::Modifiers),
+    ClipGrabToggle(usize),
+    ClipGrabAddSelected,
+    ClipGrabCancel,
+    BulkPause,
+    BulkResume,
+    BulkRemove,
+    ClearMultiSelect,
+    RenameFilenameChanged(String),
+    RenameDirChanged(String),
+    RenamePickFolder,
+    RenameConfirm,
+    RenameCancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +546,7 @@ enum ContextAction {
     Remove,
     AddUrl,
     ClearFilter,
+    Rename,
 }
 
 impl CdmApp {
@@ -577,11 +620,16 @@ impl CdmApp {
                 queue_running: true,
                 queue_interval: 5,
                 status_message: None,
-                sort: None,
+                sort: config.sort,
                 last_clipboard: None,
                 clip_ticks: 0,
                 cursor: iced::Point::new(0.0, 0.0),
                 context_menu: None,
+                multi_select: std::collections::HashSet::new(),
+                select_anchor: None,
+                modifiers: iced::keyboard::Modifiers::default(),
+                clip_grab: None,
+                rename: None,
             },
             Task::perform(
                 async move { load_tasks(&load_path).await.unwrap_or_default() },
@@ -886,6 +934,9 @@ impl CdmApp {
             iced::Event::Mouse(iced::mouse::Event::CursorMoved { position, .. }) => {
                 Some(Message::CursorMoved(position))
             }
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::ModifiersChanged(mods))
+            }
             _ => None,
         });
         Subscription::batch([engine_sub, ipc_sub, torrent_sub, tick_sub, keys, window_events, mouse_events])
@@ -919,7 +970,11 @@ impl CdmApp {
             }
             Message::Exit => iced::exit(),
             Message::Escape => {
-                if self.context_menu.is_some() {
+                if self.rename.is_some() {
+                    self.rename = None;
+                } else if self.clip_grab.is_some() {
+                    self.clip_grab = None;
+                } else if self.context_menu.is_some() {
                     self.context_menu = None;
                 } else if self.open_menu.is_some() {
                     self.open_menu = None;
@@ -1002,6 +1057,8 @@ impl CdmApp {
                     Some((c, false)) if c == idx => None,
                     Some(_) => Some((idx, true)),
                 };
+                self.config.sort = self.sort;
+                save_config_sync(&self.config);
                 Task::none()
             }
             Message::Clipboard(text) => {
@@ -1012,8 +1069,22 @@ impl CdmApp {
                     return Task::none();
                 }
                 self.last_clipboard = Some(text.clone());
-                if self.config.clipboard_watch.unwrap_or(true) && self.info.is_none() {
-                    if let Some(url) = find_first_url(&text) {
+                if self.config.clipboard_watch.unwrap_or(true)
+                    && self.info.is_none()
+                    && self.clip_grab.is_none()
+                {
+                    let urls = find_all_urls(&text);
+                    if urls.len() > 1 {
+                        self.status_message = Some((
+                            format!("{} URL terdeteksi di clipboard", urls.len()),
+                            std::time::Instant::now(),
+                        ));
+                        self.clip_grab = Some(ClipGrab {
+                            urls: urls.into_iter().map(|u| (u, true)).collect(),
+                        });
+                        return Task::none();
+                    }
+                    if let Some(url) = urls.into_iter().next() {
                         self.status_message = Some((
                             "URL terdeteksi di clipboard".into(),
                             std::time::Instant::now(),
@@ -1022,6 +1093,54 @@ impl CdmApp {
                     }
                 }
                 Task::none()
+            }
+            Message::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+                Task::none()
+            }
+            Message::ClipGrabToggle(idx) => {
+                if let Some(g) = self.clip_grab.as_mut() {
+                    if let Some((_, checked)) = g.urls.get_mut(idx) {
+                        *checked = !*checked;
+                    }
+                }
+                Task::none()
+            }
+            Message::ClipGrabCancel => {
+                self.clip_grab = None;
+                Task::none()
+            }
+            Message::ClipGrabAddSelected => {
+                let Some(g) = self.clip_grab.take() else {
+                    return Task::none();
+                };
+                let save_dir = self.save_dir_input.trim().to_string();
+                let chosen: Vec<String> = g
+                    .urls
+                    .into_iter()
+                    .filter_map(|(u, checked)| if checked { Some(u) } else { None })
+                    .collect();
+                if chosen.is_empty() {
+                    return Task::none();
+                }
+                let count = chosen.len();
+                let mut tasks = Vec::new();
+                for url in chosen {
+                    tasks.push(self.enqueue_download_to(
+                        url,
+                        None,
+                        save_dir.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                self.status_message = Some((
+                    format!("{count} URL ditambahkan dari clipboard"),
+                    std::time::Instant::now(),
+                ));
+                Task::batch(tasks)
             }
             Message::FileDropped(path) => {
                 let ext = path
@@ -1303,15 +1422,45 @@ impl CdmApp {
                 )
             }
             Message::DeleteSelected => {
-                let target = self.selected_task.or_else(|| {
-                    self.tasks
-                        .iter()
-                        .find(|i| self.selected.matches_task(&i.task, i.is_torrent))
-                        .map(|i| i.task.id)
-                });
-                if let Some(id) = target {
-                    return self.update(Message::Remove(id));
+                let mut ids: Vec<Uuid> = self.multi_select.iter().copied().collect();
+                if ids.is_empty() {
+                    if let Some(id) = self.selected_task.or_else(|| {
+                        self.tasks
+                            .iter()
+                            .find(|i| self.selected.matches_task(&i.task, i.is_torrent))
+                            .map(|i| i.task.id)
+                    }) {
+                        ids.push(id);
+                    }
                 }
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                if ids.len() == 1 {
+                    return self.update(Message::Remove(ids[0]));
+                }
+                let items: Vec<&DownloadItem> = self
+                    .tasks
+                    .iter()
+                    .filter(|i| ids.contains(&i.task.id))
+                    .collect();
+                if items.is_empty() {
+                    return Task::none();
+                }
+                let names: Vec<String> = items
+                    .iter()
+                    .take(2)
+                    .map(|i| i.task.filename.clone())
+                    .collect();
+                let has_file = items
+                    .iter()
+                    .any(|i| i.task.destination.exists() || i.task.part_path().exists());
+                self.delete_confirm = Some(DeleteConfirm {
+                    name: format!("{} item terpilih ({})", ids.len(), names.join(", ")),
+                    ids,
+                    path: PathBuf::new(),
+                    has_file,
+                });
                 Task::none()
             }
             Message::DeleteCompleted => {
@@ -1325,8 +1474,9 @@ impl CdmApp {
                     return Task::none();
                 }
                 let count = completed.len();
+                let ids: Vec<Uuid> = completed.iter().map(|(id, _, _)| *id).collect();
                 self.delete_confirm = Some(DeleteConfirm {
-                    id: Uuid::nil(),
+                    ids,
                     name: format!("{count} file selesai"),
                     path: PathBuf::new(),
                     has_file: completed.iter().any(|(_, _, p)| p.exists()),
@@ -1379,8 +1529,198 @@ impl CdmApp {
             }
             Message::SelectTask(id) => {
                 self.context_menu = None;
-                self.selected_task = if self.selected_task == Some(id) { None } else { Some(id) };
+                if self.modifiers.control() {
+                    if !self.multi_select.remove(&id) {
+                        self.multi_select.insert(id);
+                    }
+                    self.select_anchor = Some(id);
+                    self.selected_task = Some(id);
+                } else if self.modifiers.shift() {
+                    let anchor = self.select_anchor.or(self.selected_task);
+                    let ids: Vec<Uuid> = self.tasks.iter().map(|i| i.task.id).collect();
+                    if let Some(a) = anchor {
+                        if let (Some(ai), Some(bi)) =
+                            (ids.iter().position(|x| *x == a), ids.iter().position(|x| *x == id))
+                        {
+                            let (lo, hi) = if ai <= bi { (ai, bi) } else { (bi, ai) };
+                            for x in &ids[lo..=hi] {
+                                self.multi_select.insert(*x);
+                            }
+                        }
+                    } else {
+                        self.multi_select.insert(id);
+                        self.select_anchor = Some(id);
+                    }
+                    self.selected_task = Some(id);
+                } else {
+                    self.multi_select.clear();
+                    self.select_anchor = Some(id);
+                    self.selected_task = if self.selected_task == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                }
                 Task::none()
+            }
+            Message::ClearMultiSelect => {
+                self.multi_select.clear();
+                self.select_anchor = None;
+                Task::none()
+            }
+            Message::BulkPause => {
+                let ids: Vec<Uuid> = self.multi_select.iter().copied().collect();
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let torrent_ids: Vec<Uuid> = self
+                    .tasks
+                    .iter()
+                    .filter(|i| i.is_torrent && ids.contains(&i.task.id))
+                    .map(|i| i.task.id)
+                    .collect();
+                let manager = Arc::clone(&self.manager);
+                let torrents = Arc::clone(&self.torrents);
+                Task::perform(
+                    async move {
+                        for id in ids {
+                            if torrent_ids.contains(&id) {
+                                let _ = torrents.pause(id).await;
+                            } else {
+                                let _ = manager.pause(id).await;
+                            }
+                        }
+                        Ok::<(), String>(())
+                    },
+                    |_| Message::ActionFailed(String::new()),
+                )
+            }
+            Message::BulkResume => {
+                let ids: Vec<Uuid> = self.multi_select.iter().copied().collect();
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let mut http_tasks: Vec<DownloadTask> = Vec::new();
+                let mut torrent_ids: Vec<Uuid> = Vec::new();
+                for item in self.tasks.iter_mut() {
+                    if !ids.contains(&item.task.id) {
+                        continue;
+                    }
+                    if item.is_torrent {
+                        item.task.status = DownloadStatus::Queued;
+                        torrent_ids.push(item.task.id);
+                    } else if matches!(
+                        item.task.status,
+                        DownloadStatus::Paused | DownloadStatus::Failed(_) | DownloadStatus::Queued
+                    ) {
+                        item.task.status = DownloadStatus::Queued;
+                        http_tasks.push(item.task.clone());
+                    }
+                }
+                let manager = Arc::clone(&self.manager);
+                let torrents = Arc::clone(&self.torrents);
+                Task::perform(
+                    async move {
+                        for id in torrent_ids {
+                            let _ = torrents.resume(id).await;
+                        }
+                        for task in http_tasks {
+                            let _ = manager.start(task).await;
+                        }
+                        Ok::<(), String>(())
+                    },
+                    |_| Message::ActionFailed(String::new()),
+                )
+            }
+            Message::BulkRemove => return self.update(Message::DeleteSelected),
+            Message::RenameFilenameChanged(v) => {
+                if let Some(r) = self.rename.as_mut() {
+                    r.filename = v;
+                }
+                Task::none()
+            }
+            Message::RenameDirChanged(v) => {
+                if let Some(r) = self.rename.as_mut() {
+                    r.save_dir = v;
+                }
+                Task::none()
+            }
+            Message::RenamePickFolder => {
+                let start = self.rename.as_ref().map(|r| r.save_dir.clone());
+                if let Some(dir) = disk::pick_folder("Pilih folder tujuan", start.as_deref()) {
+                    if let Some(r) = self.rename.as_mut() {
+                        r.save_dir = dir;
+                    }
+                }
+                Task::none()
+            }
+            Message::RenameCancel => {
+                self.rename = None;
+                Task::none()
+            }
+            Message::RenameConfirm => {
+                let Some(r) = self.rename.take() else {
+                    return Task::none();
+                };
+                let filename = sanitize_filename(&r.filename);
+                let save_dir = r.save_dir.trim().to_string();
+                if filename.is_empty() || save_dir.is_empty() {
+                    self.error_banner = Some("Nama file dan folder tidak boleh kosong.".into());
+                    self.rename = Some(r);
+                    return Task::none();
+                }
+                let Some(pos) = self.tasks.iter().position(|i| i.task.id == r.id) else {
+                    return Task::none();
+                };
+                if self.tasks[pos].is_torrent {
+                    self.error_banner = Some("Rename/Move belum didukung untuk torrent.".into());
+                    self.rename = Some(r);
+                    return Task::none();
+                }
+                let status = self.tasks[pos].task.status.clone();
+                if matches!(status, DownloadStatus::Downloading | DownloadStatus::Probing) {
+                    self.error_banner = Some("Jeda dulu sebelum rename/move file yang sedang diunduh.".into());
+                    self.rename = Some(r);
+                    return Task::none();
+                }
+                let old_dest = self.tasks[pos].task.destination.clone();
+                let old_part = self.tasks[pos].task.part_path();
+                let new_dest = PathBuf::from(&save_dir).join(&filename);
+                let mut new_part_os = new_dest.as_os_str().to_os_string();
+                new_part_os.push(".cdmpart");
+                let new_part = PathBuf::from(new_part_os);
+
+                if status == DownloadStatus::Completed && old_dest != new_dest && old_dest.exists() {
+                    if let Some(parent) = new_dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let moved = std::fs::rename(&old_dest, &new_dest).or_else(|_| {
+                        std::fs::copy(&old_dest, &new_dest).and_then(|_| std::fs::remove_file(&old_dest))
+                    });
+                    if let Err(e) = moved {
+                        self.error_banner = Some(format!("Gagal memindahkan file: {e}"));
+                        self.rename = Some(r);
+                        return Task::none();
+                    }
+                } else if old_part != new_part && old_part.exists() {
+                    if let Some(parent) = new_part.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = std::fs::rename(&old_part, &new_part) {
+                        self.error_banner = Some(format!("Gagal memindahkan file sementara: {e}"));
+                        self.rename = Some(r);
+                        return Task::none();
+                    }
+                }
+                let item = &mut self.tasks[pos];
+                item.task.filename = filename;
+                item.task.destination = new_dest;
+                item.task.save_dir = Some(save_dir);
+                self.status_message = Some((
+                    format!("Disimpan: {}", item.task.filename),
+                    std::time::Instant::now(),
+                ));
+                self.persist_tasks()
             }
             Message::CursorMoved(pos) => {
                 self.cursor = pos;
@@ -1453,6 +1793,29 @@ impl CdmApp {
                     ContextAction::Remove => {
                         if let Some(id) = target {
                             return self.update(Message::Remove(id));
+                        }
+                    }
+                    ContextAction::Rename => {
+                        if let Some(id) = target {
+                            if let Some(t) = self.tasks.iter().find(|i| i.task.id == id) {
+                                let save_dir = t
+                                    .task
+                                    .save_dir
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .or_else(|| {
+                                        t.task
+                                            .destination
+                                            .parent()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                    })
+                                    .unwrap_or_else(default_download_dir);
+                                self.rename = Some(RenameDialog {
+                                    id,
+                                    filename: t.task.filename.clone(),
+                                    save_dir,
+                                });
+                            }
                         }
                     }
                 }
@@ -1710,41 +2073,84 @@ impl CdmApp {
                     return Task::none();
                 };
                 if !self.config.confirm_delete.unwrap_or(true) {
-                    return self.update(Message::DeleteHistoryOnly(id));
+                    self.tasks.retain(|i| i.task.id != id);
+                    self.multi_select.remove(&id);
+                    if self.selected_task == Some(id) {
+                        self.selected_task = None;
+                    }
+                    return self.persist_tasks();
                 }
                 let path = item.task.destination.clone();
                 let has_file = path.exists() || item.task.part_path().exists();
                 self.delete_confirm = Some(DeleteConfirm {
-                    id,
+                    ids: vec![id],
                     name: item.task.filename.clone(),
                     path,
                     has_file,
                 });
                 Task::none()
             }
-            Message::DeleteHistoryOnly(id) => {
-                if id == Uuid::nil() {
-                    self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
-                } else {
-                    self.tasks.retain(|i| i.task.id != id);
+            Message::DeleteHistoryOnly => {
+                let ids = self
+                    .delete_confirm
+                    .as_ref()
+                    .map(|c| c.ids.clone())
+                    .unwrap_or_default();
+                if !ids.is_empty() {
+                    self.tasks.retain(|i| !ids.contains(&i.task.id));
+                    for id in ids {
+                        self.multi_select.remove(&id);
+                        if self.selected_task == Some(id) {
+                            self.selected_task = None;
+                        }
+                    }
                 }
                 self.delete_confirm = None;
                 self.persist_tasks()
             }
-            Message::DeleteWithFile(id) if id == Uuid::nil() => {
-                let targets: Vec<(PathBuf, PathBuf)> = self
+            Message::DeleteWithFile => {
+                let ids = self
+                    .delete_confirm
+                    .as_ref()
+                    .map(|c| c.ids.clone())
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    self.delete_confirm = None;
+                    return Task::none();
+                }
+                let targets: Vec<(Uuid, PathBuf, PathBuf, bool)> = self
                     .tasks
                     .iter()
-                    .filter(|i| matches!(i.task.status, DownloadStatus::Completed))
-                    .map(|i| (i.task.destination.clone(), i.task.part_path()))
+                    .filter(|i| ids.contains(&i.task.id))
+                    .map(|i| {
+                        (
+                            i.task.id,
+                            i.task.destination.clone(),
+                            i.task.part_path(),
+                            i.is_torrent,
+                        )
+                    })
                     .collect();
-                self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
+                self.tasks.retain(|i| !ids.contains(&i.task.id));
+                for id in &ids {
+                    self.multi_select.remove(id);
+                    if self.selected_task == Some(*id) {
+                        self.selected_task = None;
+                    }
+                }
                 self.delete_confirm = None;
                 let persist = self.persist_tasks();
+                let manager = Arc::clone(&self.manager);
+                let torrents = Arc::clone(&self.torrents);
                 let remove = Task::perform(
                     async move {
                         let mut errs: Vec<String> = Vec::new();
-                        for (dest, part) in targets {
+                        for (id, dest, part, was_torrent) in targets {
+                            if was_torrent {
+                                let _ = torrents.remove(id, true).await;
+                            } else {
+                                let _ = manager.pause(id).await;
+                            }
                             for p in [part, dest] {
                                 if p.exists() {
                                     if let Err(e) = trash::delete(&p).or_else(|_| std::fs::remove_file(&p)) {
@@ -1762,62 +2168,40 @@ impl CdmApp {
                 );
                 Task::batch([persist, remove])
             }
-            Message::DeleteWithFile(id) => {
-                let Some(item) = self.tasks.iter().find(|i| i.task.id == id) else {
-                    self.delete_confirm = None;
-                    return Task::none();
-                };
-                let dest = item.task.destination.clone();
-                let part = item.task.part_path();
-                let was_torrent = item.is_torrent;
-                let manager = Arc::clone(&self.manager);
-                let torrents = Arc::clone(&self.torrents);
-                self.tasks.retain(|i| i.task.id != id);
-                self.delete_confirm = None;
-                let persist = self.persist_tasks();
-                let remove = Task::perform(
-                    async move {
-                        if was_torrent {
-                            let _ = torrents.remove(id, true).await;
-                        } else {
-                            let _ = manager.pause(id).await;
-                        }
-                        let mut errs: Vec<String> = Vec::new();
-                        for p in [part, dest] {
-                            if p.exists() {
-                                if let Err(e) = trash::delete(&p).or_else(|_| std::fs::remove_file(&p)) {
-                                    errs.push(format!("{}: {e}", p.display()));
-                                }
-                            }
-                        }
-                        if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
-                    },
-                    |res| match res {
-                        Ok(()) => Message::ActionFailed(String::new()),
-                        Err(err) => Message::ActionFailed(format!("Gagal hapus file: {err}")),
-                    },
-                );
-                Task::batch([persist, remove])
-            }
             Message::DeleteCancel => {
                 self.delete_confirm = None;
                 Task::none()
             }
             Message::ClearCompleted => {
+                let ids: Vec<Uuid> = self
+                    .tasks
+                    .iter()
+                    .filter(|i| matches!(i.task.status, DownloadStatus::Completed))
+                    .map(|i| i.task.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Task::none();
+                }
                 let has_file = self
                     .tasks
                     .iter()
                     .any(|i| matches!(i.task.status, DownloadStatus::Completed) && i.task.destination.exists());
                 if has_file {
                     self.delete_confirm = Some(DeleteConfirm {
-                        id: Uuid::nil(),
-                        name: format!("{} file selesai", self.tasks.iter().filter(|i| matches!(i.task.status, DownloadStatus::Completed)).count()),
+                        name: format!("{} file selesai", ids.len()),
+                        ids,
                         path: PathBuf::new(),
                         has_file: true,
                     });
                     Task::none()
                 } else {
-                    self.tasks.retain(|i| !matches!(i.task.status, DownloadStatus::Completed));
+                    self.tasks.retain(|i| !ids.contains(&i.task.id));
+                    for id in &ids {
+                        self.multi_select.remove(id);
+                        if self.selected_task == Some(*id) {
+                            self.selected_task = None;
+                        }
+                    }
                     self.persist_tasks()
                 }
             }
@@ -2191,10 +2575,16 @@ impl CdmApp {
         let content_area: Element<'_, Message> = row![sidebar, table].height(Length::Fill).into();
 
         let torrent_bar = if self.show_add_torrent { Some(self.view_add_torrent_bar()) } else { None };
+        let selection_bar = if !self.multi_select.is_empty() {
+            Some(self.view_selection_bar())
+        } else {
+            None
+        };
 
         let mut root = column![menubar, toolbar];
         if let Some(bar) = add_bar { root = root.push(bar); }
         if let Some(bar) = torrent_bar { root = root.push(bar); }
+        if let Some(bar) = selection_bar { root = root.push(bar); }
         if let Some(err) = error { root = root.push(err); }
         root = root.push(content_area).push(statusbar);
 
@@ -2224,6 +2614,12 @@ impl CdmApp {
         }
         if self.preview.open {
             top = iced::widget::stack![top, self.preview.view().map(Message::PreviewMessage)].into();
+        }
+        if self.clip_grab.is_some() {
+            top = iced::widget::stack![top, self.view_clip_grab()].into();
+        }
+        if self.rename.is_some() {
+            top = iced::widget::stack![top, self.view_rename_dialog()].into();
         }
         if self.context_menu.is_some() {
             top = iced::widget::stack![top, self.view_context_menu()].into();
@@ -2399,12 +2795,12 @@ impl CdmApp {
                 iced::widget::horizontal_space(),
                 button(text("Hapus Riwayat").size(12))
                     .padding([6, 12])
-                    .on_press(Message::DeleteHistoryOnly(c.id)),
+                    .on_press(Message::DeleteHistoryOnly),
                 if c.has_file {
                     button(text("Hapus dengan File").size(12))
                         .padding([6, 14])
                         .style(theme::danger_btn_style())
-                        .on_press(Message::DeleteWithFile(c.id))
+                        .on_press(Message::DeleteWithFile)
                 } else {
                     button(text("Hapus dengan File").size(12))
                         .padding([6, 14])
@@ -2631,6 +3027,170 @@ impl CdmApp {
             .into()
     }
 
+    fn view_selection_bar(&self) -> Element<'_, Message> {
+        container(
+            row![
+                icon("\u{e835}", 15.0).color(theme::ACCENT_BLUE()),
+                text(format!("{} dipilih", self.multi_select.len()))
+                    .size(12)
+                    .color(theme::ACCENT_BLUE()),
+                button(text("Pause").size(12))
+                    .padding([4, 10])
+                    .style(theme::toolbar_btn_style(false))
+                    .on_press(Message::BulkPause),
+                button(text("Resume").size(12))
+                    .padding([4, 10])
+                    .style(theme::toolbar_btn_style(false))
+                    .on_press(Message::BulkResume),
+                button(text("Remove").size(12))
+                    .padding([4, 10])
+                    .style(theme::danger_btn_style())
+                    .on_press(Message::BulkRemove),
+                iced::widget::horizontal_space(),
+                button(text("Clear Selection").size(12))
+                    .padding([4, 10])
+                    .style(theme::toolbar_btn_style(false))
+                    .on_press(Message::ClearMultiSelect),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([5, 12]),
+        )
+        .width(Length::Fill)
+        .style(theme::header_row_style)
+        .into()
+    }
+
+    fn view_clip_grab(&self) -> Element<'_, Message> {
+        let Some(g) = self.clip_grab.as_ref() else {
+            return iced::widget::horizontal_space().into();
+        };
+        let checked_count = g.urls.iter().filter(|(_, c)| *c).count();
+        let mut list = column![].spacing(4);
+        for (i, (url, checked)) in g.urls.iter().enumerate() {
+            list = list.push(
+                checkbox(truncate_text(url, 68), *checked)
+                    .on_toggle(move |_| Message::ClipGrabToggle(i))
+                    .size(14)
+                    .text_size(11)
+                    .style(theme::checkbox_style),
+            );
+        }
+        let body = column![
+            row![
+                icon("\u{e14d}", 18.0).color(theme::ACCENT_BLUE()),
+                text("URL dari clipboard").size(14),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            text(format!(
+                "{} URL ditemukan \u{2022} {} dicentang",
+                g.urls.len(),
+                checked_count
+            ))
+            .size(11)
+            .color(theme::TEXT_DIM()),
+            scrollable(container(list).padding([4, 6]))
+                .height(Length::Fixed(260.0))
+                .style(theme::scrollbar_style),
+            row![
+                iced::widget::horizontal_space(),
+                button(text(format!("Add Selected ({checked_count})")).size(12))
+                    .padding([6, 14])
+                    .style(theme::toolbar_btn_style(true))
+                    .on_press(Message::ClipGrabAddSelected),
+                button(text("Cancel").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::ClipGrabCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let card: Element<'_, Message> = container(body)
+            .padding(14)
+            .width(Length::Fixed(560.0))
+            .style(theme::modal_style())
+            .into();
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::dim_backdrop())
+            .into()
+    }
+
+    fn view_rename_dialog(&self) -> Element<'_, Message> {
+        let Some(r) = self.rename.as_ref() else {
+            return iced::widget::horizontal_space().into();
+        };
+        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
+        let body = column![
+            row![
+                icon("\u{e24d}", 18.0).color(theme::ACCENT_BLUE()),
+                text("Rename / Move").size(14),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            horizontal_rule(1),
+            label("Nama file"),
+            text_input("nama-file.bin", &r.filename)
+                .on_input(Message::RenameFilenameChanged)
+                .on_submit(Message::RenameConfirm)
+                .padding([6, 8])
+                .size(12)
+                .style(theme::text_input_style),
+            label("Folder tujuan"),
+            row![
+                text_input("Folder", &r.save_dir)
+                    .on_input(Message::RenameDirChanged)
+                    .on_submit(Message::RenameConfirm)
+                    .padding([6, 8])
+                    .size(12)
+                    .width(Length::Fill)
+                    .style(theme::text_input_style),
+                button(text("Browse...").size(12))
+                    .padding([6, 10])
+                    .on_press(Message::RenamePickFolder),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                iced::widget::horizontal_space(),
+                button(text("Simpan").size(12))
+                    .padding([6, 14])
+                    .style(theme::toolbar_btn_style(true))
+                    .on_press(Message::RenameConfirm),
+                button(text("Cancel").size(12))
+                    .padding([6, 12])
+                    .on_press(Message::RenameCancel),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+
+        let card: Element<'_, Message> = container(body)
+            .padding(14)
+            .width(Length::Fixed(500.0))
+            .style(theme::modal_style())
+            .into();
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::dim_backdrop())
+            .into()
+    }
+
     fn view_toolbar(&self) -> Element<'_, Message> {
         fn btn<'a>(ic: &'static str, label: &'a str, tint: iced::Color, msg: Option<Message>) -> iced::widget::Button<'a, Message> {
             let mut b = button(
@@ -2654,7 +3214,8 @@ impl CdmApp {
         let has_paused = self.tasks.iter().any(|i| matches!(i.task.status,
             DownloadStatus::Paused | DownloadStatus::Failed(_)));
         let has_completed = self.tasks.iter().any(|i| matches!(i.task.status, DownloadStatus::Completed));
-        let has_selected = self.tasks.iter().any(|i| self.selected.matches_task(&i.task, i.is_torrent));
+        let has_selected = self.tasks.iter().any(|i| self.selected.matches_task(&i.task, i.is_torrent))
+            || !self.multi_select.is_empty();
 
         // Warna ikon per grup ala referensi: teal (tambah), ungu (tools), pink (hapus), biru (antrean).
         let (c_add, c_tools, c_del, c_queue, c_gray) = (
@@ -3247,7 +3808,7 @@ impl CdmApp {
         .padding([7, ROW_PAD_X])
         .align_y(Alignment::Center);
 
-        let selected = self.selected_task == Some(task.id);
+        let selected = self.selected_task == Some(task.id) || self.multi_select.contains(&task.id);
 
         mouse_area(
             button(
@@ -3294,6 +3855,15 @@ impl CdmApp {
                     _ => {}
                 }
                 v.push(("Redownload", ContextAction::Redownload, true));
+                if matches!(
+                    status,
+                    Some(DownloadStatus::Completed)
+                        | Some(DownloadStatus::Queued)
+                        | Some(DownloadStatus::Paused)
+                        | Some(DownloadStatus::Failed(_))
+                ) {
+                    v.push(("Rename / Move...", ContextAction::Rename, true));
+                }
                 v.push(("Copy URL", ContextAction::CopyUrl, true));
                 v.push(("Remove", ContextAction::Remove, true));
                 v

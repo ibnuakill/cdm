@@ -118,6 +118,7 @@ async fn probe_once(
                         etag: header_string(&h, ETAG),
                         last_modified: header_string(&h, LAST_MODIFIED),
                         user_agent: String::new(),
+                        server_checksum: parse_server_checksum(&h),
                     });
                 }
             }
@@ -136,7 +137,63 @@ async fn probe_once(
         etag: header_string(&headers, ETAG),
         last_modified: header_string(&headers, LAST_MODIFIED),
         user_agent: String::new(),
+        server_checksum: parse_server_checksum(&headers),
     })
+}
+
+/// Ambil checksum yang diiklankan server dari header standar:
+/// `Repr-Digest`/`Digest` (`sha-256=:base64:`, `md5=base64`), `x-goog-hash`
+/// (`sha256=base64,md5=base64`), dan `Content-MD5` (base64).
+fn parse_server_checksum(headers: &HeaderMap) -> Option<String> {
+    use base64::Engine as _;
+    use crate::checksum::hex_lower;
+
+    fn decode_b64(s: &str) -> Option<Vec<u8>> {
+        let t = s.trim().trim_matches(':').trim();
+        base64::engine::general_purpose::STANDARD.decode(t).ok()
+    }
+
+    // SHA-256 diutamakan daripada MD5.
+    for name in ["repr-digest", "digest", "x-goog-hash"] {
+        for value in headers.get_all(name) {
+            let Ok(text) = value.to_str() else { continue };
+            for part in text.split(',') {
+                let Some((k, v)) = part.split_once('=') else { continue };
+                let key = k.trim().to_ascii_lowercase();
+                if key == "sha-256" || key == "sha256" {
+                    if let Some(bytes) = decode_b64(v) {
+                        if bytes.len() == 32 {
+                            return Some(format!("sha256:{}", hex_lower(&bytes)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["digest", "x-goog-hash"] {
+        for value in headers.get_all(name) {
+            let Ok(text) = value.to_str() else { continue };
+            for part in text.split(',') {
+                let Some((k, v)) = part.split_once('=') else { continue };
+                let key = k.trim().to_ascii_lowercase();
+                if key == "md5" {
+                    if let Some(bytes) = decode_b64(v) {
+                        if bytes.len() == 16 {
+                            return Some(format!("md5:{}", hex_lower(&bytes)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = headers.get("content-md5").and_then(|v| v.to_str().ok()) {
+        if let Some(bytes) = decode_b64(v) {
+            if bytes.len() == 16 {
+                return Some(format!("md5:{}", hex_lower(&bytes)));
+            }
+        }
+    }
+    None
 }
 
 fn header_string(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -347,6 +404,33 @@ mod tests {
             "my file.zip"
         );
         assert_eq!(extract_filename(None, "https://example.com/"), "download.bin");
+    }
+
+    #[test]
+    fn parses_digest_headers() {
+        use reqwest::header::HeaderMap;
+        let mut h = HeaderMap::new();
+        // md5("abc") = 900150983cd24fb0d6963f7d28e17f72 -> base64 kAFQmDzST7DWlj99KOF/cg==
+        h.insert("x-goog-hash", "crc32c=n03x6A==,md5=kAFQmDzST7DWlj99KOF/cg==".parse().unwrap());
+        assert_eq!(
+            parse_server_checksum(&h).as_deref(),
+            Some("md5:900150983cd24fb0d6963f7d28e17f72")
+        );
+
+        let mut h = HeaderMap::new();
+        let sha_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        h.insert("repr-digest", format!("sha-256=:{sha_b64}:").parse().unwrap());
+        assert_eq!(
+            parse_server_checksum(&h).as_deref(),
+            Some(format!("sha256:{}", "0".repeat(64)).as_str())
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert("content-md5", "kAFQmDzST7DWlj99KOF/cg==".parse().unwrap());
+        assert_eq!(
+            parse_server_checksum(&h).as_deref(),
+            Some("md5:900150983cd24fb0d6963f7d28e17f72")
+        );
     }
 
     #[test]

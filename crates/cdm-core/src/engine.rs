@@ -102,12 +102,106 @@ impl SpeedLimiter {
     }
 }
 
+/// Batas koneksi per-host. Cap diturunkan otomatis (dibagi dua, minimal 1)
+/// saat server menolak koneksi tambahan (429/503); semua task ke host yang
+/// sama berbagi limiter ini.
+struct HostLimiter {
+    state: std::sync::Mutex<HostLimitState>,
+    notify: tokio::sync::Notify,
+}
+
+struct HostLimitState {
+    cap: u8,
+    active: u8,
+}
+
+struct HostPermit {
+    limiter: Arc<HostLimiter>,
+}
+
+impl HostLimiter {
+    fn new(cap: u8) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(HostLimitState {
+                cap: cap.max(1),
+                active: 0,
+            }),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>) -> HostPermit {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active < st.cap {
+                    st.active += 1;
+                    return HostPermit {
+                        limiter: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn lower(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cap > 1 {
+            st.cap = (st.cap / 2).max(1);
+            drop(st);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn cap(&self) -> u8 {
+        self.state.lock().map(|s| s.cap).unwrap_or(1)
+    }
+}
+
+impl Drop for HostPermit {
+    fn drop(&mut self) {
+        let mut st = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.active = st.active.saturating_sub(1);
+        drop(st);
+        self.limiter.notify.notify_waiters();
+    }
+}
+
+fn host_key(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn host_limiter_for(
+    map: &Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
+    url: &str,
+    initial_cap: u8,
+) -> Arc<HostLimiter> {
+    let key = host_key(url);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| HostLimiter::new(initial_cap))
+        .clone()
+}
+
 pub struct DownloadManager {
     client: Client,
     event_tx: broadcast::Sender<DownloadEvent>,
     cancel_senders: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
     queue_semaphore: Arc<Semaphore>,
     speed_limiter: Arc<SpeedLimiter>,
+    host_limiters: Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
 }
 
 impl Default for DownloadManager {
@@ -132,6 +226,7 @@ impl DownloadManager {
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
             queue_semaphore: Arc::new(Semaphore::new(permits)),
             speed_limiter: Arc::new(SpeedLimiter::new(config.speed_limit_bps)),
+            host_limiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -160,6 +255,7 @@ impl DownloadManager {
         let cancel_senders = Arc::clone(&self.cancel_senders);
         let semaphore = Arc::clone(&self.queue_semaphore);
         let limiter = Arc::clone(&self.speed_limiter);
+        let host_limiters = Arc::clone(&self.host_limiters);
 
         tokio::spawn(async move {
             let id = task.id;
@@ -168,7 +264,15 @@ impl DownloadManager {
                 Err(_) => return,
             };
 
-            let result = run_task(&client, &mut task, &event_tx, cancel_rx, &limiter).await;
+            let result = run_task(
+                &client,
+                &mut task,
+                &event_tx,
+                cancel_rx,
+                &limiter,
+                &host_limiters,
+            )
+            .await;
             cancel_senders.lock().await.remove(&id);
 
             match result {
@@ -285,6 +389,7 @@ async fn run_task(
     event_tx: &broadcast::Sender<DownloadEvent>,
     cancel_rx: watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    host_limiters: &Arc<std::sync::Mutex<HashMap<String, Arc<HostLimiter>>>>,
 ) -> Result<(), DownloadError> {
     if *cancel_rx.borrow() {
         return Err(DownloadError::Paused);
@@ -318,6 +423,17 @@ async fn run_task(
     task.user_agent = Some(probe.user_agent.clone());
     let task_client = build_task_client(&probe.user_agent, task.referrer.as_deref());
     let client: &Client = &task_client;
+
+    // Batas koneksi per-host: pakai cap yang sudah dipelajari untuk host ini.
+    let host_limiter = host_limiter_for(host_limiters, &probe.final_url, task.connections);
+    let learned_cap = host_limiter.cap();
+    if learned_cap < task.connections {
+        task.connections = learned_cap.max(1);
+    }
+    // Checksum yang diiklankan server dipakai otomatis bila user tidak set sendiri.
+    if task.expected_checksum.is_none() {
+        task.expected_checksum = probe.server_checksum.clone();
+    }
 
     if task.filename.is_empty() {
         task.filename = probe.filename;
@@ -414,6 +530,7 @@ async fn run_task(
             &downloaded_counter,
             &cancel_rx,
             limiter,
+            &host_limiter,
             validator.as_deref(),
         )
         .await
@@ -432,6 +549,7 @@ async fn run_task(
                     &downloaded_counter,
                     &cancel_rx,
                     limiter,
+                    &host_limiter,
                     total_known,
                     validator.as_deref(),
                 )
@@ -447,6 +565,7 @@ async fn run_task(
             &downloaded_counter,
             &cancel_rx,
             limiter,
+            &host_limiter,
             total_known,
             validator.as_deref(),
         )
@@ -478,17 +597,20 @@ async fn run_task(
         }
     }
 
-    // Verifikasi SHA-256 bila user/ekstensi memberikan checksum yang diharapkan.
+    // Verifikasi checksum (SHA-256 / MD5) bila user/ekstensi/server memberikannya.
     if let Some(expected) = task.expected_checksum.as_deref() {
-        let expected = expected
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(expected.trim());
-        if expected.len() == 64 {
-            let actual = crate::checksum::sha256_file(&part_path).await?;
-            if !actual.eq_ignore_ascii_case(expected) {
+        if let Some((algo, want)) = crate::checksum::parse_expected(expected) {
+            let actual = match algo {
+                crate::checksum::ChecksumAlgo::Sha256 => {
+                    crate::checksum::sha256_file(&part_path).await?
+                }
+                crate::checksum::ChecksumAlgo::Md5 => {
+                    crate::checksum::md5_file(&part_path).await?
+                }
+            };
+            if !actual.eq_ignore_ascii_case(&want) {
                 return Err(DownloadError::ChecksumMismatch(format!(
-                    "diharapkan {expected}, aktual {actual}"
+                    "diharapkan {want}, aktual {actual}"
                 )));
             }
         }
@@ -510,6 +632,7 @@ async fn download_multipart(
     counter: &Arc<AtomicU64>,
     cancel_rx: &watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    host_limiter: &Arc<HostLimiter>,
     validator: Option<&str>,
 ) -> Result<(), DownloadError> {
     let file = OpenOptions::new()
@@ -534,6 +657,7 @@ async fn download_multipart(
         let total_counter = Arc::clone(counter);
         let mut cancel_rx = cancel_rx.clone();
         let limiter = Arc::clone(limiter);
+        let host_limiter = Arc::clone(host_limiter);
         let validator = validator.map(str::to_string);
 
         join_set.spawn(async move {
@@ -554,6 +678,7 @@ async fn download_multipart(
                     &total_counter,
                     &mut cancel_rx,
                     &limiter,
+                    &host_limiter,
                     validator.as_deref(),
                     total_bytes,
                 )
@@ -618,12 +743,17 @@ async fn download_segment(
     total_counter: &AtomicU64,
     cancel_rx: &mut watch::Receiver<bool>,
     limiter: &SpeedLimiter,
+    host_limiter: &Arc<HostLimiter>,
     validator: Option<&str>,
     expected_total: u64,
 ) -> Result<(), DownloadError> {
     let start = segment.remaining_start();
     if start > segment.end {
         return Ok(());
+    }
+    let _host_permit = host_limiter.acquire().await;
+    if *cancel_rx.borrow() {
+        return Err(DownloadError::Paused);
     }
     let expected = segment.end - start + 1;
     let mut req = client
@@ -634,6 +764,10 @@ async fn download_segment(
     }
     let mut resp = req.send().await?;
     let status = resp.status();
+    if matches!(status.as_u16(), 429 | 503) {
+        // Server menolak koneksi tambahan: turunkan cap host untuk semua worker.
+        host_limiter.lower();
+    }
     if matches!(status.as_u16(), 408 | 429 | 503) {
         if let Some(secs) = retry_after_secs(resp.headers()) {
             return Err(DownloadError::RetryAfter(secs));
@@ -735,6 +869,7 @@ async fn download_single(
     counter: &Arc<AtomicU64>,
     cancel_rx: &watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    host_limiter: &Arc<HostLimiter>,
     total: Option<u64>,
     validator: Option<&str>,
 ) -> Result<(), DownloadError> {
@@ -742,7 +877,15 @@ async fn download_single(
     let mut cancel_wait = cancel_rx.clone();
     loop {
         match download_single_attempt(
-            client, url, part_path, counter, cancel_rx, limiter, total, validator,
+            client,
+            url,
+            part_path,
+            counter,
+            cancel_rx,
+            limiter,
+            host_limiter,
+            total,
+            validator,
         )
         .await
         {
@@ -775,9 +918,14 @@ async fn download_single_attempt(
     counter: &Arc<AtomicU64>,
     cancel_rx: &watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    host_limiter: &Arc<HostLimiter>,
     total: Option<u64>,
     validator: Option<&str>,
 ) -> Result<(), DownloadError> {
+    let _host_permit = host_limiter.acquire().await;
+    if *cancel_rx.borrow() {
+        return Err(DownloadError::Paused);
+    }
     let already = counter.load(Ordering::Relaxed);
     let mut req = client.get(url);
     // Resume single-stream: minta sisa byte dari offset terakhir.
@@ -791,6 +939,9 @@ async fn download_single_attempt(
     let status = resp.status();
 
     if matches!(status.as_u16(), 408 | 429 | 503) {
+        if matches!(status.as_u16(), 429 | 503) {
+            host_limiter.lower();
+        }
         if let Some(secs) = retry_after_secs(resp.headers()) {
             return Err(DownloadError::RetryAfter(secs));
         }
@@ -1018,6 +1169,24 @@ mod tests {
         assert_eq!(retry_delay(0), Duration::from_millis(500));
         assert_eq!(retry_delay(1), Duration::from_millis(1000));
         assert_eq!(retry_delay(20), RETRY_MAX_DELAY);
+    }
+
+    #[tokio::test]
+    async fn host_limiter_caps_and_lowers() {
+        let l = HostLimiter::new(4);
+        assert_eq!(l.cap(), 4);
+        let p1 = l.acquire().await;
+        let p2 = l.acquire().await;
+        assert_eq!(l.state.lock().unwrap().active, 2);
+        l.lower();
+        assert_eq!(l.cap(), 2);
+        l.lower();
+        assert_eq!(l.cap(), 1);
+        l.lower();
+        assert_eq!(l.cap(), 1);
+        drop(p1);
+        drop(p2);
+        assert_eq!(l.state.lock().unwrap().active, 0);
     }
 
     #[tokio::test]

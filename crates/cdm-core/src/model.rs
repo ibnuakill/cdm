@@ -40,6 +40,9 @@ pub struct ProbeResult {
     pub last_modified: Option<String>,
     /// User-Agent yang berhasil dipakai probe; dipakai juga oleh engine.
     pub user_agent: String,
+    /// Checksum yang diiklankan server (Repr-Digest/Digest/x-goog-hash/Content-MD5),
+    /// dalam format `sha256:<hex>` atau `md5:<hex>`.
+    pub server_checksum: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -45,6 +45,9 @@ pub struct AppConfig {
     /// Deteksi otomatis URL di clipboard (buka dialog download).
     #[serde(default)]
     pub clipboard_watch: Option<bool>,
+    /// Sort kolom tabel yang terakhir dipakai: (indeks kolom, naik?).
+    #[serde(default)]
+    pub sort: Option<(usize, bool)>,
 }
 
 pub fn load_config_sync() -> AppConfig {
