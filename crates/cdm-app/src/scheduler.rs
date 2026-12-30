@@ -51,14 +51,14 @@ pub enum SchedulerMessage {
 
 impl SchedulerState {
     pub fn view(&self) -> Element<'_, SchedulerMessage> {
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM);
+        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
 
         let mut list = column![].spacing(4).width(Length::Fill);
         if self.schedules.is_empty() {
             list = list.push(
                 text("Belum ada jadwal. Tambahkan di bawah.")
                     .size(12)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::TEXT_DIM()),
             );
         }
         for s in &self.schedules {
@@ -70,7 +70,7 @@ impl SchedulerState {
                         .width(Length::Fill),
                     text(format!("{}  {}", s.action, status))
                         .size(11)
-                        .color(if s.enabled { theme::ACCENT_GREEN } else { theme::TEXT_DIM })
+                        .color(if s.enabled { theme::ACCENT_GREEN() } else { theme::TEXT_DIM() })
                         .width(Length::Fixed(120.0)),
                     button(text(if s.enabled { "Matikan" } else { "Nyalakan" }).size(11))
                         .padding([3, 8])
@@ -87,7 +87,7 @@ impl SchedulerState {
 
         let body = column![
             row![
-                text("\u{e8b5}").size(18.0).color(theme::ACCENT_BLUE),
+                text("\u{e8b5}").size(18.0).color(theme::ACCENT_BLUE()),
                 text("Scheduler").size(14),
             ]
             .spacing(8)
@@ -101,17 +101,21 @@ impl SchedulerState {
                     .on_input(SchedulerMessage::NewStartChanged)
                     .padding([6, 8])
                     .size(12)
-                    .width(Length::FillPortion(1)),
+                    .width(Length::FillPortion(1))
+                .style(theme::text_input_style),
                 text_input("Berhenti (opsional)", &self.new_stop)
                     .on_input(SchedulerMessage::NewStopChanged)
                     .padding([6, 8])
                     .size(12)
-                    .width(Length::FillPortion(1)),
+                    .width(Length::FillPortion(1))
+                .style(theme::text_input_style),
                 iced::widget::pick_list(
                     &["start", "stop"][..],
                     Some(self.new_action.as_str()),
                     |v: &str| SchedulerMessage::NewActionChanged(v.to_string()),
                 )
+                .style(theme::pick_list_style)
+                .menu_style(theme::menu_style)
                 .text_size(12)
                 .padding([4, 8]),
             ]

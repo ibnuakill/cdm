@@ -12,6 +12,7 @@ pub struct OptionsState {
     pub speed_limit: String,
     pub torrent_port: String,
     pub confirm_delete: bool,
+    pub clipboard_watch: bool,
     pub category_dirs: Vec<(String, String)>,
 }
 
@@ -23,6 +24,7 @@ impl Default for OptionsState {
             speed_limit: "0".into(),
             torrent_port: "0".into(),
             confirm_delete: true,
+            clipboard_watch: true,
             category_dirs: Vec::new(),
         }
     }
@@ -36,17 +38,18 @@ pub enum OptionsMessage {
     SpeedLimitChanged(String),
     TorrentPortChanged(String),
     ConfirmDeleteToggled(bool),
+    ClipboardWatched(bool),
     CategoryDirChanged(String, String),
     Save,
 }
 
 impl OptionsState {
     pub fn view(&self) -> Element<'_, OptionsMessage> {
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM);
+        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
 
         let mut body = column![
             row![
-                text("\u{f013}").size(18.0).color(theme::ACCENT_BLUE),
+                text("\u{f013}").size(18.0).color(theme::ACCENT_BLUE()),
                 text("Options").size(14),
             ]
             .spacing(8)
@@ -56,21 +59,30 @@ impl OptionsState {
             text_input("3", &self.max_concurrent)
                 .on_input(OptionsMessage::MaxConcurrentChanged)
                 .padding([6, 8])
-                .size(12),
+                .size(12)
+            .style(theme::text_input_style),
             label("Speed limit (KB/s, 0 = unlimited)"),
             text_input("0", &self.speed_limit)
                 .on_input(OptionsMessage::SpeedLimitChanged)
                 .padding([6, 8])
-                .size(12),
+                .size(12)
+            .style(theme::text_input_style),
             label("Torrent listen port (0 = random)"),
             text_input("0", &self.torrent_port)
                 .on_input(OptionsMessage::TorrentPortChanged)
                 .padding([6, 8])
-                .size(12),
+                .size(12)
+            .style(theme::text_input_style),
             checkbox("Konfirmasi saat menghapus", self.confirm_delete)
                 .on_toggle(OptionsMessage::ConfirmDeleteToggled)
                 .size(14)
-                .text_size(12),
+                .text_size(12)
+            .style(theme::checkbox_style),
+            checkbox("Pantau URL di clipboard", self.clipboard_watch)
+                .on_toggle(OptionsMessage::ClipboardWatched)
+                .size(14)
+                .text_size(12)
+            .style(theme::checkbox_style),
         ]
         .spacing(8)
         .width(Length::Fill);
@@ -85,7 +97,8 @@ impl OptionsState {
                         text_input("Folder", dir)
                             .on_input(move |v| OptionsMessage::CategoryDirChanged(cat.clone(), v))
                             .padding([5, 8])
-                            .size(12),
+                            .size(12)
+                        .style(theme::text_input_style),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -126,7 +139,7 @@ impl OptionsState {
 /// Baris teks seragam untuk dialog.
 pub fn info_row(label: &'static str, value: String) -> Element<'static, OptionsMessage> {
     row![
-        text(label).size(11).color(theme::TEXT_DIM).width(Length::Fixed(110.0)),
+        text(label).size(11).color(theme::TEXT_DIM()).width(Length::Fixed(110.0)),
         text(value).size(12).line_height(LineHeight::Relative(1.2)),
     ]
     .spacing(8)

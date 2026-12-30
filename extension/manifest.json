@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Central Download Manager",
-  "version": "0.1.0",
-  "description": "Tangkap unduhan browser dan kirim ke aplikasi desktop CDM.",
+  "version": "0.2.1",
+  "description": "Tangkap unduhan browser, tombol Download video di YouTube, dan kirim ke aplikasi desktop CDM.",
   "permissions": [
+    "contextMenus",
     "downloads",
     "nativeMessaging",
     "storage"
@@ -15,5 +16,19 @@
     "default_popup": "popup/popup.html",
     "default_title": "Central Download Manager"
   },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*", "*://youtu.be/*"],
+      "js": ["yt.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbnppXtAInxsL3ZPYY8f30yZoV44SRA9qWlvCdyaEo59IsH4DeuW9pRiZjgU185rIqgAHeBYG1kzd506c7SYZMjGJCJcNB3vAGUBsRcxQr8/TuMG8BFnweUkzlg70KdFCWDH9+uJyQF5deXKSm6ofErOeXdrK5kvC4RwfBVtiZfs5MOdUE7Sf4nniXPyi0IlcubGCCe7bJ7O1V9gRy9zvM8E0756eS+gBmFJ9Vx6AJi9h95Vz8J1r1cwdOdHtQWS1H0iNLeJaH632T3A3z9Yr/gMMX7zhyHmqad19e5Xg5KSZHb8xC9YkkSiDmP6pt5L5f/h85obfneFKnB6KZriQIDAQAB"
 }

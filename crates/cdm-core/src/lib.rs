@@ -1,9 +1,11 @@
+pub mod checksum;
 pub mod engine;
 pub mod error;
 pub mod model;
 pub mod probe;
 pub mod store;
 pub mod torrent;
+pub mod youtube;
 
 pub use engine::{DownloadManager, EngineConfig};
 pub use error::DownloadError;

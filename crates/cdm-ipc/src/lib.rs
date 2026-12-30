@@ -9,6 +9,9 @@ pub struct AddDownloadRequest {
     pub filename: Option<String>,
     pub referrer: Option<String>,
     pub user_agent: Option<String>,
+    /// Pilihan kualitas YouTube (itag) dari tombol unduh di halaman.
+    #[serde(default)]
+    pub itag: Option<u32>,
 }
 
 /// Pesan IPC antara `cdm-nmhost` dan `cdm-app`.

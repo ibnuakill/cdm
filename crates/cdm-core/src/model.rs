@@ -36,6 +36,8 @@ pub struct ProbeResult {
     pub filename: String,
     pub total_bytes: Option<u64>,
     pub supports_range: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,17 @@ pub struct DownloadTask {
     /// Task ini dijalankan oleh engine torrent, bukan HTTP.
     #[serde(default)]
     pub is_torrent: bool,
+    /// Pilihan kualitas YouTube (itag muxed), dari panel ekstensi.
+    #[serde(default)]
+    pub itag: Option<u32>,
+    /// Validator server untuk resume aman (If-Range / deteksi file berubah).
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    /// SHA-256 (hex) yang diharapkan; diverifikasi sebelum file di-rename.
+    #[serde(default)]
+    pub expected_checksum: Option<String>,
 }
 
 impl DownloadTask {
@@ -75,6 +88,10 @@ impl DownloadTask {
             description: None,
             save_dir: None,
             is_torrent: false,
+            itag: None,
+            etag: None,
+            last_modified: None,
+            expected_checksum: None,
         }
     }
 

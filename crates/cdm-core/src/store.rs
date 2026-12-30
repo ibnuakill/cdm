@@ -36,6 +36,15 @@ pub struct AppConfig {
     /// Port listen torrent (0 = acak).
     #[serde(default)]
     pub torrent_port: Option<u16>,
+    /// Batas kecepatan global dalam byte/detik (None = tanpa batas).
+    #[serde(default)]
+    pub speed_limit_bps: Option<u64>,
+    /// Tampilkan dialog konfirmasi saat menghapus entri.
+    #[serde(default)]
+    pub confirm_delete: Option<bool>,
+    /// Deteksi otomatis URL di clipboard (buka dialog download).
+    #[serde(default)]
+    pub clipboard_watch: Option<bool>,
 }
 
 pub fn load_config_sync() -> AppConfig {

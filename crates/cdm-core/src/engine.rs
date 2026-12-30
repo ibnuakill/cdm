@@ -1,7 +1,7 @@
 use crate::error::DownloadError;
 use crate::model::{build_segments, DownloadEvent, DownloadStatus, DownloadTask, Segment};
 use crate::probe::probe_url;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -18,8 +18,11 @@ use uuid::Uuid;
 const MULTIPART_THRESHOLD_BYTES: u64 = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const CHECKPOINT_EVERY_TICKS: u32 = 5;
-const MAX_SEGMENT_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 5;
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_CONCURRENT: usize = 3;
 
 #[derive(Debug, Clone)]
@@ -37,17 +40,26 @@ impl Default for EngineConfig {
     }
 }
 
-/// Token-bucket sederhana untuk membatasi kecepatan unduhan global (0 = tanpa batas).
+/// Token bucket global: burst 1 detik, tahan perubahan limit tanpa tidur panjang.
 struct SpeedLimiter {
     limit_bps: AtomicU64,
-    next_slot: Mutex<Instant>,
+    bucket: Mutex<Bucket>,
+}
+
+struct Bucket {
+    tokens: f64,
+    updated: Instant,
 }
 
 impl SpeedLimiter {
     fn new(limit_bps: Option<u64>) -> Self {
+        let limit = limit_bps.unwrap_or(0);
         Self {
-            limit_bps: AtomicU64::new(limit_bps.unwrap_or(0)),
-            next_slot: Mutex::new(Instant::now()),
+            limit_bps: AtomicU64::new(limit),
+            bucket: Mutex::new(Bucket {
+                tokens: limit as f64,
+                updated: Instant::now(),
+            }),
         }
     }
 
@@ -57,22 +69,36 @@ impl SpeedLimiter {
     }
 
     async fn throttle(&self, bytes: usize) {
-        let limit = self.limit_bps.load(Ordering::Relaxed);
-        if limit == 0 || bytes == 0 {
+        if bytes == 0 {
             return;
         }
-
-        let delay = Duration::from_secs_f64(bytes as f64 / limit as f64);
-        let sleep_until = {
-            let mut next = self.next_slot.lock().await;
-            let now = Instant::now();
-            let base = if *next > now { *next } else { now };
-            let target = base + delay;
-            *next = target;
-            target
-        };
-
-        tokio::time::sleep_until(sleep_until.into()).await;
+        let mut charged = false;
+        loop {
+            let limit = self.limit_bps.load(Ordering::Relaxed);
+            if limit == 0 {
+                return;
+            }
+            let wait = {
+                let mut b = self.bucket.lock().await;
+                let now = Instant::now();
+                let elapsed = now.duration_since(b.updated).as_secs_f64();
+                b.updated = now;
+                let cap = limit as f64;
+                if b.tokens < cap {
+                    b.tokens = (b.tokens + elapsed * limit as f64).min(cap);
+                }
+                if !charged {
+                    b.tokens -= bytes as f64;
+                    charged = true;
+                }
+                if b.tokens >= 0.0 {
+                    return;
+                }
+                Duration::from_secs_f64((-b.tokens) / limit as f64)
+                    .min(Duration::from_secs(2))
+            };
+            tokio::time::sleep(wait).await;
+        }
     }
 }
 
@@ -94,8 +120,14 @@ impl DownloadManager {
     pub fn new(config: EngineConfig) -> Self {
         let (event_tx, _) = broadcast::channel(256);
         let permits = config.max_concurrent_downloads.max(1);
+        let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .user_agent(concat!("CDM/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             event_tx,
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
             queue_semaphore: Arc::new(Semaphore::new(permits)),
@@ -112,9 +144,16 @@ impl DownloadManager {
     }
 
     /// Memulai atau melanjutkan unduhan di background task Tokio dengan antrean semaphore.
+    /// Idempoten: memanggil ulang untuk task yang masih aktif tidak memulai duplikat.
     pub async fn start(&self, mut task: DownloadTask) -> Result<(), DownloadError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.cancel_senders.lock().await.insert(task.id, cancel_tx);
+        {
+            let mut senders = self.cancel_senders.lock().await;
+            if senders.contains_key(&task.id) {
+                return Ok(());
+            }
+            senders.insert(task.id, cancel_tx);
+        }
 
         let client = self.client.clone();
         let event_tx = self.event_tx.clone();
@@ -159,6 +198,66 @@ impl DownloadManager {
         let _ = tx.send(true);
         Ok(())
     }
+
+    pub async fn is_active(&self, id: Uuid) -> bool {
+        self.cancel_senders.lock().await.contains_key(&id)
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.cancel_senders.lock().await.len()
+    }
+}
+
+fn validator_differs(old: Option<&str>, new: Option<&str>) -> bool {
+    matches!((old, new), (Some(a), Some(b)) if a != b)
+}
+
+fn segments_valid(segments: &[Segment], total: u64) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    let mut expected = 0u64;
+    for (i, s) in segments.iter().enumerate() {
+        if s.index as usize != i || s.start != expected || s.end < s.start {
+            return false;
+        }
+        let len = s.end - s.start + 1;
+        if s.downloaded > len {
+            return false;
+        }
+        expected = s.end + 1;
+    }
+    expected == total
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let factor = 1u64 << attempt.min(5);
+    (RETRY_BASE_DELAY * factor as u32).min(RETRY_MAX_DELAY)
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+/// Baca `Retry-After` dalam detik (format tanggal HTTP diabaikan).
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 async fn run_task(
@@ -173,7 +272,17 @@ async fn run_task(
     }
 
     task.status = DownloadStatus::Probing;
-    let probe = probe_url(client, &task.url).await?;
+    // URL YouTube di-resolve dulu ke tautan media langsung (googlevideo).
+    let source_url = if crate::youtube::is_youtube_url(&task.url) {
+        let v = crate::youtube::resolve(client, &task.url, task.itag).await?;
+        if task.filename.is_empty() {
+            task.filename = v.filename.clone();
+        }
+        v.url
+    } else {
+        task.url.clone()
+    };
+    let probe = probe_url(client, &source_url).await?;
 
     if *cancel_rx.borrow() {
         return Err(DownloadError::Paused);
@@ -182,7 +291,24 @@ async fn run_task(
     if task.filename.is_empty() {
         task.filename = probe.filename;
     }
+
+    let part_path = task.part_path();
+    let had_progress =
+        task.downloaded_bytes > 0 || task.segments.iter().any(|s| s.downloaded > 0);
+    let size_changed =
+        matches!((task.total_bytes, probe.total_bytes), (Some(a), Some(b)) if a != b);
+    let validator_changed = validator_differs(task.etag.as_deref(), probe.etag.as_deref())
+        || validator_differs(task.last_modified.as_deref(), probe.last_modified.as_deref());
+    if had_progress && (size_changed || validator_changed) {
+        // File di server berubah: jangan campur byte lama dan baru.
+        task.segments.clear();
+        task.downloaded_bytes = 0;
+        let _ = fs::remove_file(&part_path).await;
+    }
+
     task.total_bytes = probe.total_bytes;
+    task.etag = probe.etag.clone();
+    task.last_modified = probe.last_modified.clone();
     task.status = DownloadStatus::Downloading;
 
     let _ = event_tx.send(DownloadEvent::Started {
@@ -197,18 +323,17 @@ async fn run_task(
         }
     }
 
-    let part_path = task.part_path();
-
     let total_known = probe.total_bytes;
     let use_multipart = matches!(
         (probe.total_bytes, probe.supports_range, task.connections),
         (Some(total), true, conns) if conns > 1 && total >= MULTIPART_THRESHOLD_BYTES
     );
+    let validator = probe.etag.clone().or_else(|| probe.last_modified.clone());
 
     let mut seg_counters: Vec<Arc<AtomicU64>> = Vec::new();
     if use_multipart {
         let total = total_known.unwrap_or(0);
-        if task.segments.is_empty() {
+        if !segments_valid(&task.segments, total) {
             task.segments = build_segments(total, task.connections);
         }
         // Validasi .cdmpart sebelum resume: kalau hilang/terpotong, jangan
@@ -219,12 +344,19 @@ async fn run_task(
                 seg.downloaded = 0;
             }
             task.downloaded_bytes = 0;
+            let _ = fs::remove_file(&part_path).await;
         }
         seg_counters = task
             .segments
             .iter()
             .map(|s| Arc::new(AtomicU64::new(s.downloaded)))
             .collect();
+    } else if task.downloaded_bytes > 0 {
+        let meta_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+        if meta_len < task.downloaded_bytes {
+            task.downloaded_bytes = 0;
+            let _ = fs::remove_file(&part_path).await;
+        }
     }
 
     let downloaded_counter = Arc::new(AtomicU64::new(task.downloaded_bytes));
@@ -239,8 +371,9 @@ async fn run_task(
         cancel_rx.clone(),
     );
 
+    let mut completed_multipart = use_multipart;
     let download_result = if use_multipart {
-        download_multipart(
+        match download_multipart(
             client,
             &probe.final_url,
             &part_path,
@@ -250,30 +383,92 @@ async fn run_task(
             &downloaded_counter,
             &cancel_rx,
             limiter,
+            validator.as_deref(),
         )
         .await
+        {
+            Err(DownloadError::RangeIgnored(_)) => {
+                // Server berhenti mendukung Range: ulangi bersih sebagai single-stream.
+                completed_multipart = false;
+                task.segments.clear();
+                task.downloaded_bytes = 0;
+                downloaded_counter.store(0, Ordering::Relaxed);
+                let _ = fs::remove_file(&part_path).await;
+                download_single(
+                    client,
+                    &probe.final_url,
+                    &part_path,
+                    &downloaded_counter,
+                    &cancel_rx,
+                    limiter,
+                    total_known,
+                    validator.as_deref(),
+                )
+                .await
+            }
+            other => other,
+        }
     } else {
         download_single(
             client,
             &probe.final_url,
             &part_path,
-            task.downloaded_bytes,
             &downloaded_counter,
             &cancel_rx,
             limiter,
+            total_known,
+            validator.as_deref(),
         )
         .await
     };
 
     progress_handle.abort();
-    task.downloaded_bytes = downloaded_counter.load(Ordering::Relaxed);
+    let final_bytes = downloaded_counter.load(Ordering::Relaxed);
+    task.downloaded_bytes = final_bytes;
     download_result?;
+
+    if let Some(total) = total_known {
+        if final_bytes != total {
+            return Err(DownloadError::ShortBody(format!(
+                "{final_bytes} dari {total} byte"
+            )));
+        }
+    }
+    if completed_multipart && task.segments.iter().any(|s| !s.is_complete()) {
+        return Err(DownloadError::ShortBody("segmen belum selesai".into()));
+    }
+
+    // Pastikan ukuran file final benar sebelum rename.
+    if let (Some(total), Ok(meta)) = (total_known, fs::metadata(&part_path).await) {
+        if meta.len() != total {
+            if let Ok(f) = OpenOptions::new().write(true).open(&part_path).await {
+                let _ = f.set_len(total).await;
+            }
+        }
+    }
+
+    // Verifikasi SHA-256 bila user/ekstensi memberikan checksum yang diharapkan.
+    if let Some(expected) = task.expected_checksum.as_deref() {
+        let expected = expected
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(expected.trim());
+        if expected.len() == 64 {
+            let actual = crate::checksum::sha256_file(&part_path).await?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(DownloadError::ChecksumMismatch(format!(
+                    "diharapkan {expected}, aktual {actual}"
+                )));
+            }
+        }
+    }
 
     fs::rename(&part_path, &task.destination).await?;
     task.status = DownloadStatus::Completed;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_multipart(
     client: &Client,
     url: &str,
@@ -284,6 +479,7 @@ async fn download_multipart(
     counter: &Arc<AtomicU64>,
     cancel_rx: &watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    validator: Option<&str>,
 ) -> Result<(), DownloadError> {
     let file = OpenOptions::new()
         .create(true)
@@ -307,6 +503,7 @@ async fn download_multipart(
         let total_counter = Arc::clone(counter);
         let mut cancel_rx = cancel_rx.clone();
         let limiter = Arc::clone(limiter);
+        let validator = validator.map(str::to_string);
 
         join_set.spawn(async move {
             let mut attempt: u32 = 0;
@@ -326,14 +523,19 @@ async fn download_multipart(
                     &total_counter,
                     &mut cancel_rx,
                     &limiter,
+                    validator.as_deref(),
+                    total_bytes,
                 )
                 .await;
 
                 match res {
                     Ok(()) => return Ok(()),
-                    Err(err) if is_retryable(&err) && attempt < MAX_SEGMENT_RETRIES => {
+                    Err(err) if is_retryable(&err) && attempt < MAX_RETRIES => {
+                        let delay = match &err {
+                            DownloadError::RetryAfter(s) => Duration::from_secs((*s).min(60)),
+                            _ => retry_delay(attempt),
+                        };
                         attempt += 1;
-                        let delay = RETRY_BASE_DELAY * attempt;
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
                             _ = cancel_rx.changed() => {
@@ -375,6 +577,7 @@ async fn download_multipart(
     final_res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_segment(
     client: &Client,
     url: &str,
@@ -384,25 +587,76 @@ async fn download_segment(
     total_counter: &AtomicU64,
     cancel_rx: &mut watch::Receiver<bool>,
     limiter: &SpeedLimiter,
+    validator: Option<&str>,
+    expected_total: u64,
 ) -> Result<(), DownloadError> {
     let start = segment.remaining_start();
-    let range_header = format!("bytes={start}-{}", segment.end);
-
-    let mut resp = client.get(url).header(RANGE, range_header).send().await?;
+    if start > segment.end {
+        return Ok(());
+    }
+    let expected = segment.end - start + 1;
+    let mut req = client
+        .get(url)
+        .header(RANGE, format!("bytes={start}-{}", segment.end));
+    if let Some(v) = validator {
+        req = req.header(IF_RANGE, v);
+    }
+    let mut resp = req.send().await?;
     let status = resp.status();
+    if matches!(status.as_u16(), 408 | 429 | 503) {
+        if let Some(secs) = retry_after_secs(resp.headers()) {
+            return Err(DownloadError::RetryAfter(secs));
+        }
+    }
+    if status == StatusCode::OK {
+        // Server menolak Range (If-Range bisa jadi sebabnya): ulangi sebagai
+        // single-stream dari nol. Jika file memang berubah, byte baru tetap benar.
+        return Err(DownloadError::RangeIgnored(format!(
+            "segmen {}",
+            segment.index
+        )));
+    }
     // Wajib 206: server yang mengabaikan Range (200) akan menulis seluruh body
     // di offset segmen dan merusak file.
     if status != StatusCode::PARTIAL_CONTENT {
         return Err(DownloadError::UnexpectedStatus(status));
     }
+    if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+        let (r_start, r_end, r_total) =
+            parse_content_range(cr).ok_or_else(|| DownloadError::BadRange(cr.to_string()))?;
+        if r_start != start {
+            return Err(DownloadError::BadRange(format!(
+                "mulai {} bukan {}",
+                r_start, start
+            )));
+        }
+        if r_end > segment.end {
+            return Err(DownloadError::BadRange(format!(
+                "akhir {} melebihi {}",
+                r_end, segment.end
+            )));
+        }
+        if let Some(t) = r_total {
+            if t != expected_total {
+                return Err(DownloadError::FileChanged(format!(
+                    "ukuran berubah {} -> {}",
+                    expected_total, t
+                )));
+            }
+        }
+    }
 
     let mut file = OpenOptions::new().write(true).open(part_path).await?;
     file.seek(SeekFrom::Start(start)).await?;
 
+    let mut written = 0u64;
     loop {
         if *cancel_rx.borrow() {
             file.flush().await?;
             return Err(DownloadError::Paused);
+        }
+        if written >= expected {
+            break;
         }
 
         tokio::select! {
@@ -414,10 +668,15 @@ async fn download_segment(
             }
             chunk_res = resp.chunk() => {
                 match chunk_res? {
-                    Some(bytes) => {
+                    Some(mut bytes) => {
+                        let left = (expected - written) as usize;
+                        if bytes.len() > left {
+                            bytes.truncate(left);
+                        }
                         limiter.throttle(bytes.len()).await;
                         file.write_all(&bytes).await?;
                         let len = bytes.len() as u64;
+                        written += len;
                         seg_counter.fetch_add(len, Ordering::Relaxed);
                         total_counter.fetch_add(len, Ordering::Relaxed);
                     }
@@ -428,34 +687,116 @@ async fn download_segment(
     }
 
     file.flush().await?;
+    if written < expected {
+        return Err(DownloadError::ShortBody(format!(
+            "segmen {}: {} dari {} byte",
+            segment.index, written, expected
+        )));
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_single(
     client: &Client,
     url: &str,
     part_path: &Path,
-    already: u64,
     counter: &Arc<AtomicU64>,
     cancel_rx: &watch::Receiver<bool>,
     limiter: &Arc<SpeedLimiter>,
+    total: Option<u64>,
+    validator: Option<&str>,
 ) -> Result<(), DownloadError> {
+    let mut attempt: u32 = 0;
+    let mut cancel_wait = cancel_rx.clone();
+    loop {
+        match download_single_attempt(
+            client, url, part_path, counter, cancel_rx, limiter, total, validator,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable(&err) && attempt < MAX_RETRIES => {
+                let delay = match &err {
+                    DownloadError::RetryAfter(s) => Duration::from_secs((*s).min(60)),
+                    _ => retry_delay(attempt),
+                };
+                attempt += 1;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel_wait.changed() => {
+                        if *cancel_wait.borrow() {
+                            return Err(DownloadError::Paused);
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_single_attempt(
+    client: &Client,
+    url: &str,
+    part_path: &Path,
+    counter: &Arc<AtomicU64>,
+    cancel_rx: &watch::Receiver<bool>,
+    limiter: &Arc<SpeedLimiter>,
+    total: Option<u64>,
+    validator: Option<&str>,
+) -> Result<(), DownloadError> {
+    let already = counter.load(Ordering::Relaxed);
     let mut req = client.get(url);
     // Resume single-stream: minta sisa byte dari offset terakhir.
     if already > 0 {
         req = req.header(RANGE, format!("bytes={already}-"));
+        if let Some(v) = validator {
+            req = req.header(IF_RANGE, v);
+        }
     }
     let mut resp = req.send().await?;
     let status = resp.status();
 
-    let resume_ok = already > 0 && status == StatusCode::PARTIAL_CONTENT;
-    if already > 0 && !resume_ok {
-        // Server mengabaikan Range: mulai ulang dari nol agar tidak append duplikat.
-        counter.store(0, Ordering::Relaxed);
+    if matches!(status.as_u16(), 408 | 429 | 503) {
+        if let Some(secs) = retry_after_secs(resp.headers()) {
+            return Err(DownloadError::RetryAfter(secs));
+        }
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && already > 0 && total == Some(already) {
+        return Ok(());
     }
     if !status.is_success() {
         return Err(DownloadError::UnexpectedStatus(status));
     }
+
+    let resume_ok = already > 0 && status == StatusCode::PARTIAL_CONTENT;
+    if resume_ok {
+        if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+            let (start, _end, range_total) = parse_content_range(cr)
+                .ok_or_else(|| DownloadError::BadRange(cr.to_string()))?;
+            if start != already {
+                return Err(DownloadError::BadRange(format!(
+                    "mulai {} bukan {}",
+                    start, already
+                )));
+            }
+            if let (Some(t), Some(exp)) = (range_total, total) {
+                if t != exp {
+                    return Err(DownloadError::FileChanged(format!(
+                        "ukuran berubah {} -> {}",
+                        exp, t
+                    )));
+                }
+            }
+        }
+    }
+    if already > 0 && !resume_ok {
+        // Server mengabaikan Range (atau validator tidak dikirim): mulai dari nol.
+        counter.store(0, Ordering::Relaxed);
+    }
+    let offset = if resume_ok { already } else { 0 };
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -465,13 +806,21 @@ async fn download_single(
         .await?;
     if resume_ok {
         file.seek(SeekFrom::Start(already)).await?;
+        file.set_len(already).await?;
     }
 
+    let expected_remaining = total.map(|t| t.saturating_sub(offset));
+    let mut written = 0u64;
     let mut cancel_rx = cancel_rx.clone();
     loop {
         if *cancel_rx.borrow() {
             file.flush().await?;
             return Err(DownloadError::Paused);
+        }
+        if let Some(exp) = expected_remaining {
+            if written >= exp {
+                break;
+            }
         }
 
         tokio::select! {
@@ -483,10 +832,21 @@ async fn download_single(
             }
             chunk_res = resp.chunk() => {
                 match chunk_res? {
-                    Some(bytes) => {
+                    Some(mut bytes) => {
+                        if let Some(exp) = expected_remaining {
+                            let left = (exp - written) as usize;
+                            if bytes.len() > left {
+                                bytes.truncate(left);
+                            }
+                        }
+                        if bytes.is_empty() {
+                            break;
+                        }
                         limiter.throttle(bytes.len()).await;
                         file.write_all(&bytes).await?;
-                        counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        let len = bytes.len() as u64;
+                        written += len;
+                        counter.fetch_add(len, Ordering::Relaxed);
                     }
                     None => break,
                 }
@@ -495,24 +855,40 @@ async fn download_single(
     }
 
     file.flush().await?;
+    if let Some(exp) = expected_remaining {
+        if written < exp {
+            return Err(DownloadError::ShortBody(format!(
+                "{} dari {} byte",
+                written, exp
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Error yang layak di-retry: jaringan, timeout, dan status 5xx/429.
-/// `Paused` dan 4xx lain tidak di-retry.
+/// Error yang layak di-retry: jaringan, timeout, body terpotong, dan status 5xx/429.
+/// `Paused`, `FileChanged`, `BadRange`, `RangeIgnored`, dan 4xx lain tidak di-retry.
 fn is_retryable(err: &DownloadError) -> bool {
     match err {
-        DownloadError::Http(e) => {
-            e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
-        }
+        DownloadError::Http(e) => !e.is_builder() && !e.is_redirect(),
         DownloadError::Io(e) => matches!(
             e.kind(),
-            std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
         ),
         DownloadError::UnexpectedStatus(status) => {
-            status.is_server_error() || status.as_u16() == 429
+            status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
         }
-        DownloadError::Paused | DownloadError::TaskNotFound(_) => false,
+        DownloadError::ShortBody(_) => true,
+        DownloadError::RetryAfter(_) => true,
+        DownloadError::Paused
+        | DownloadError::TaskNotFound(_)
+        | DownloadError::Youtube(_)
+        | DownloadError::FileChanged(_)
+        | DownloadError::BadRange(_)
+        | DownloadError::RangeIgnored(_)
+        | DownloadError::ChecksumMismatch(_) => false,
     }
 }
 
@@ -579,4 +955,37 @@ fn spawn_progress_reporter(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range() {
+        assert_eq!(parse_content_range("bytes 0-0/100"), Some((0, 0, Some(100))));
+        assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
+        assert_eq!(parse_content_range("garbage"), None);
+        assert_eq!(parse_content_range("bytes 9-3/10"), None);
+    }
+
+    #[test]
+    fn validates_segments() {
+        let segs = build_segments(1000, 3);
+        assert!(segments_valid(&segs, 1000));
+        let mut bad = segs.clone();
+        bad[1].downloaded = 100_000;
+        assert!(!segments_valid(&bad, 1000));
+        let mut gap = segs.clone();
+        gap[1].start += 1;
+        assert!(!segments_valid(&gap, 1000));
+        assert!(!segments_valid(&segs, 999));
+    }
+
+    #[test]
+    fn backoff_is_capped() {
+        assert_eq!(retry_delay(0), Duration::from_millis(500));
+        assert_eq!(retry_delay(1), Duration::from_millis(1000));
+        assert_eq!(retry_delay(20), RETRY_MAX_DELAY);
+    }
 }
