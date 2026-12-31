@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi rilis (mis. 0.1.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Siapkan paket
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/cdm-app.exe dist/cdm-app.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item LICENSE dist/LICENSE
+          Copy-Item PRIVACY.md dist/PRIVACY.md
+          Compress-Archive -Path extension\* -DestinationPath dist/cdm-extension.zip -Force
+          Compress-Archive -Path dist\cdm-app.exe, dist\README.md, dist\LICENSE, dist\PRIVACY.md, dist\cdm-extension.zip -DestinationPath dist/cdm-windows-x64.zip -Force
+          Get-ChildItem dist
+
+      - name: Buat rilis (tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "CDM ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/cdm-app.exe
+            dist/cdm-windows-x64.zip
+            dist/cdm-extension.zip
+          body: |
+            Central Download Manager ${{ github.ref_name }} untuk Windows (x64).
+
+            Isi rilis:
+            - `cdm-app.exe` — aplikasi desktop + native messaging host
+            - `cdm-extension.zip` — ekstensi browser (load unpacked)
+            - `cdm-windows-x64.zip` — semua file di atas dalam satu paket
+
+            Cara pasang singkat: jalankan `cdm-app.exe` sekali (host browser didaftarkan otomatis),
+            lalu muat ekstensi lewat `edge://extensions` / `chrome://extensions` → Developer mode →
+            Load unpacked. Detail lengkap ada di README.
+
+      - name: Buat rilis (manual)
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "CDM ${{ inputs.version }}"
+          tag_name: "v${{ inputs.version }}"
+          generate_release_notes: true
+          files: |
+            dist/cdm-app.exe
+            dist/cdm-windows-x64.zip
+            dist/cdm-extension.zip
