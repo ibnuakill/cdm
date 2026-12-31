@@ -5,6 +5,7 @@ mod disk;
 mod format;
 mod ipc;
 mod nmhost;
+mod nmhost_reg;
 mod options;
 mod preview;
 mod scheduler;
@@ -58,9 +59,6 @@ fn window_icon() -> Option<iced::window::Icon> {
     iced::window::icon::from_rgba(RAW.to_vec(), 64, 64).ok()
 }
 
-fn autostart_flag(cfg: &AppConfig) -> bool {
-    cfg.autostart.unwrap_or(true)
-}
 
 const ICON_FONT: &str = "Material Icons";
 
@@ -410,13 +408,11 @@ struct CdmApp {
     filter_column: Option<usize>,
     filter_text: String,
     selected_task: Option<Uuid>,
-    show_sidebar: bool,
     /// Saat diciutkan: hanya header "All Downloads" yang tampil.
     collapsed: bool,
     /// Grup sidebar yang sedang terbuka (chevron turun).
     expanded: std::collections::HashSet<StatusGroup>,
     queue_running: bool,
-    queue_interval: u32,
     /// Pesan singkat di status bar (mis. "Selesai: file.zip"), hilang setelah beberapa detik.
     status_message: Option<(String, std::time::Instant)>,
     /// Sort aktif: (indeks kolom, naik?).
@@ -459,7 +455,6 @@ enum Message {
     TorrentInputChanged(String),
     AddTorrent,
     TorrentEvent(cdm_core::TorrentEvent),
-    TorrentsAdded(Vec<(Uuid, String, u64)>),
     TorrentFilesLoaded(Vec<(String, u64)>),
     IpcAddDownload(AddDownloadRequest),
     ResumeAll,
@@ -478,7 +473,6 @@ enum Message {
     SchedulerMessage(scheduler::SchedulerMessage),
     Preview,
     PreviewMessage(preview::PreviewMessage),
-    PreviewLoaded(Option<preview::PreviewState>),
     Tick,
     ClearFilter,
     SelectTask(Uuid),
@@ -486,7 +480,6 @@ enum Message {
     Resume(Uuid),
     Remove(Uuid),
     StopAll,
-    ClearCompleted,
     OpenFolder(PathBuf),
     SelectSidebar(SidebarItem),
     SelectSpeedLimit(SpeedLimitOption),
@@ -526,7 +519,6 @@ enum Message {
     DeleteCancel,
     CursorMoved(iced::Point),
     OpenContext(Option<Uuid>, iced::Point),
-    CloseContext,
     ContextAction(ContextAction, Option<Uuid>),
     ModifiersChanged(iced::keyboard::Modifiers),
     ClipGrabToggle(usize),
@@ -589,11 +581,23 @@ impl CdmApp {
         // Default aktif: daftarkan CDM ke Run Windows supaya langsung terhubung setelah login.
         let autostart = config.autostart.unwrap_or(true);
         let _ = autostart::set_enabled(autostart);
+        // Native messaging host didaftarkan sendiri saat startup (ID ekstensi tetap).
+        let _ = nmhost_reg::ensure_registered();
         let engine_config = EngineConfig {
             max_concurrent_downloads: config.max_concurrent.unwrap_or(3).max(1),
             speed_limit_bps: config.speed_limit_bps,
             site_rules: config.site_rules.clone(),
         };
+        // Proxy dari config dipakai sebelum client HTTP pertama dibangun.
+        let proxy_mode = match options::ProxyChoice::from_key(config.proxy_mode.as_deref()) {
+            options::ProxyChoice::System => cdm_core::proxy::ProxyMode::System,
+            options::ProxyChoice::Direct => cdm_core::proxy::ProxyMode::Direct,
+            options::ProxyChoice::Manual => cdm_core::proxy::ProxyMode::Manual {
+                url: config.proxy_url.clone().unwrap_or_default(),
+                bypass: config.proxy_bypass.clone().unwrap_or_default(),
+            },
+        };
+        cdm_core::proxy::set(proxy_mode);
         let initial_speed_limit = SpeedLimitOption::from_bps(config.speed_limit_bps);
         (
             Self {
@@ -624,11 +628,9 @@ impl CdmApp {
                 filter_column: None,
                 filter_text: String::new(),
                 selected_task: None,
-                show_sidebar: true,
                 collapsed: false,
                 expanded: StatusGroup::ALL.iter().copied().collect(),
                 queue_running: true,
-                queue_interval: 5,
                 status_message: None,
                 sort: config.sort,
                 last_clipboard: None,
@@ -705,10 +707,11 @@ impl CdmApp {
         let referrer = self.info.as_ref().and_then(|d| d.referrer.clone());
         Task::perform(
             async move {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(20))
-                    .build()
-                    .map_err(|e| e.to_string())?;
+                let client = cdm_core::proxy::apply(
+                    reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)),
+                )
+                .build()
+                .map_err(|e| e.to_string())?;
                 let res = if cdm_core::youtube::is_youtube_url(&probe_url) {
                     match cdm_core::youtube::resolve(&client, &probe_url, itag).await {
                         Ok(v) => cdm_core::probe::probe_url(
@@ -745,11 +748,6 @@ impl CdmApp {
                 }),
             },
         )
-    }
-
-    fn enqueue_download(&mut self, url: String, custom_filename: Option<String>) -> Task<Message> {
-        let save_dir = self.save_dir_input.trim().to_string();
-        self.enqueue_download_to(url, custom_filename, save_dir, None, None, None, None, Vec::new())
     }
 
     fn enqueue_download_to(
@@ -1382,7 +1380,6 @@ impl CdmApp {
                 Task::batch([start, self.persist_tasks()])
             }
             Message::TorrentEvent(event) => self.handle_torrent_event(event),
-            Message::TorrentsAdded(_) => Task::none(),
             Message::TorrentFilesLoaded(files) => {
                 for (name, len) in files {
                     self.preview.items.push(preview::PreviewItem {
@@ -1745,10 +1742,6 @@ impl CdmApp {
                 self.cursor = pos;
                 Task::none()
             }
-            Message::CloseContext => {
-                self.context_menu = None;
-                Task::none()
-            }
             Message::OpenContext(target, pos) => {
                 if let Some(id) = target {
                     self.selected_task = Some(id);
@@ -1851,6 +1844,12 @@ impl CdmApp {
                 self.options.torrent_port = self.config.torrent_port.unwrap_or(0).to_string();
                 self.options.confirm_delete = self.config.confirm_delete.unwrap_or(true);
                 self.options.clipboard_watch = self.config.clipboard_watch.unwrap_or(true);
+                self.options.proxy =
+                    options::ProxyChoice::from_key(self.config.proxy_mode.as_deref());
+                self.options.proxy_url = self.config.proxy_url.clone().unwrap_or_default();
+                self.options.proxy_bypass = self.config.proxy_bypass.clone().unwrap_or_default();
+                self.options.system_proxy_info = cdm_core::proxy::system_proxy_display()
+                    .unwrap_or_else(|| "tidak ada (koneksi langsung)".into());
                 self.options.category_dirs = self
                     .config
                     .category_dirs
@@ -1880,12 +1879,6 @@ impl CdmApp {
             Message::PreviewMessage(msg) => {
                 if matches!(msg, preview::PreviewMessage::Close) {
                     self.preview.open = false;
-                }
-                Task::none()
-            }
-            Message::PreviewLoaded(state) => {
-                if let Some(st) = state {
-                    self.preview = st;
                 }
                 Task::none()
             }
@@ -2227,39 +2220,6 @@ impl CdmApp {
                 self.delete_confirm = None;
                 Task::none()
             }
-            Message::ClearCompleted => {
-                let ids: Vec<Uuid> = self
-                    .tasks
-                    .iter()
-                    .filter(|i| matches!(i.task.status, DownloadStatus::Completed))
-                    .map(|i| i.task.id)
-                    .collect();
-                if ids.is_empty() {
-                    return Task::none();
-                }
-                let has_file = self
-                    .tasks
-                    .iter()
-                    .any(|i| matches!(i.task.status, DownloadStatus::Completed) && i.task.destination.exists());
-                if has_file {
-                    self.delete_confirm = Some(DeleteConfirm {
-                        name: format!("{} file selesai", ids.len()),
-                        ids,
-                        path: PathBuf::new(),
-                        has_file: true,
-                    });
-                    Task::none()
-                } else {
-                    self.tasks.retain(|i| !ids.contains(&i.task.id));
-                    for id in &ids {
-                        self.multi_select.remove(id);
-                        if self.selected_task == Some(*id) {
-                            self.selected_task = None;
-                        }
-                    }
-                    self.persist_tasks()
-                }
-            }
             Message::OpenFolder(path) => {
                 let dir = path.parent().unwrap_or(&path).to_path_buf();
                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
@@ -2345,6 +2305,23 @@ impl CdmApp {
             options::OptionsMessage::TorrentPortChanged(v) => { self.options.torrent_port = v; Task::none() }
             options::OptionsMessage::ConfirmDeleteToggled(v) => { self.options.confirm_delete = v; Task::none() }
             options::OptionsMessage::ClipboardWatched(v) => { self.options.clipboard_watch = v; Task::none() }
+            options::OptionsMessage::ProxyChanged(v) => {
+                self.options.proxy = v;
+                if v == options::ProxyChoice::System && self.options.system_proxy_info.is_empty() {
+                    self.options.system_proxy_info = cdm_core::proxy::system_proxy_display()
+                        .unwrap_or_else(|| "tidak ada (koneksi langsung)".into());
+                }
+                Task::none()
+            }
+            options::OptionsMessage::ProxyUrlChanged(v) => { self.options.proxy_url = v; Task::none() }
+            options::OptionsMessage::ProxyBypassChanged(v) => { self.options.proxy_bypass = v; Task::none() }
+            options::OptionsMessage::ProxyGetSystem => {
+                let info = cdm_core::proxy::system_proxy_display();
+                self.options.proxy = options::ProxyChoice::System;
+                self.options.system_proxy_info = info
+                    .unwrap_or_else(|| "tidak ada (koneksi langsung)".into());
+                Task::none()
+            }
             options::OptionsMessage::CategoryDirChanged(cat, dir) => {
                 if let Some(slot) = self.options.category_dirs.iter_mut().find(|(c, _)| *c == cat) {
                     slot.1 = dir;
@@ -2417,11 +2394,25 @@ impl CdmApp {
                 }
                 self.config.site_rules = rules;
                 self.manager.set_site_rules(self.config.site_rules.clone());
+                self.config.proxy_mode = Some(self.options.proxy.key().to_string());
+                let purl = self.options.proxy_url.trim().to_string();
+                let pbypass = self.options.proxy_bypass.trim().to_string();
+                self.config.proxy_url = (!purl.is_empty()).then(|| purl.clone());
+                self.config.proxy_bypass = (!pbypass.is_empty()).then(|| pbypass.clone());
+                let mode = match self.options.proxy {
+                    options::ProxyChoice::System => cdm_core::proxy::ProxyMode::System,
+                    options::ProxyChoice::Direct => cdm_core::proxy::ProxyMode::Direct,
+                    options::ProxyChoice::Manual => cdm_core::proxy::ProxyMode::Manual {
+                        url: purl,
+                        bypass: pbypass,
+                    },
+                };
+                cdm_core::proxy::set(mode);
+                self.manager.rebuild_client();
                 save_config_sync(&self.config);
                 self.options.open = false;
                 Task::none()
             }
-            options::OptionsMessage::Open => { self.options.open = true; Task::none() }
         }
     }
 
@@ -2648,10 +2639,6 @@ impl CdmApp {
         }
     }
 
-    fn count_in_sidebar(&self, item: SidebarItem) -> usize {
-        self.tasks.iter().filter(|i| item.matches_task(&i.task, i.is_torrent)).count()
-    }
-
     fn selected_item(&self) -> Option<&DownloadItem> {
         self.selected_task
             .and_then(|id| self.tasks.iter().find(|i| i.task.id == id))
@@ -2759,9 +2746,9 @@ impl CdmApp {
             bar = bar.push(
                 button(
                     container(text(label).size(12).color(if active {
-                        theme::TEXT()
+                        theme::text()
                     } else {
-                        theme::TEXT_DIM()
+                        theme::text_dim()
                     }))
                     .padding([3, 0])
                     .width(Length::Fill)
@@ -2841,7 +2828,7 @@ impl CdmApp {
         for (label, msg) in items {
             panel = panel.push(
                 button(
-                    container(text(label).size(12).color(theme::TEXT()))
+                    container(text(label).size(12).color(theme::text()))
                         .padding([5, 10])
                         .width(Length::Fill),
                 )
@@ -2876,30 +2863,30 @@ impl CdmApp {
         let detail: Element<'_, Message> = if c.path.as_os_str().is_empty() {
             text(format!("{} entri selesai di daftar.", c.name))
                 .size(12)
-                .color(theme::TEXT_DIM())
+                .color(theme::text_dim())
                 .into()
         } else {
             text(c.path.display().to_string())
                 .size(11)
-                .color(theme::TEXT_DIM())
+                .color(theme::text_dim())
                 .into()
         };
 
         let warn: Element<'_, Message> = if c.has_file {
             text("Pilih \"Hapus dengan file\" untuk ikut membuang file di disk. Tindakan ini tidak bisa dibatalkan.")
                 .size(11)
-                .color(theme::TEXT_DIM())
+                .color(theme::text_dim())
                 .into()
         } else {
             text("File tidak ditemukan di disk; hanya entri daftar yang dihapus.")
                 .size(11)
-                .color(theme::TEXT_DIM())
+                .color(theme::text_dim())
                 .into()
         };
 
         let body = column![
             row![
-                icon("\u{e872}", 18.0).color(theme::ACCENT_RED()),
+                icon("\u{e872}", 18.0).color(theme::accent_red()),
                 text("Hapus dari daftar?").size(14),
             ]
             .spacing(8)
@@ -2953,7 +2940,7 @@ impl CdmApp {
             return iced::widget::horizontal_space().into();
         };
 
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
+        let label = |s: &'static str| text(s).size(11).color(theme::text_dim());
 
         let size_text = match d.size {
             Some(n) => format_bytes(n),
@@ -3033,7 +3020,7 @@ impl CdmApp {
                 if d.probing { "• memeriksa..." } else { "" }
             ))
             .size(11)
-            .color(theme::TEXT_DIM()),
+            .color(theme::text_dim()),
             {
                 let mut info_lines: Vec<String> = Vec::new();
                 if let Some(v) = d.etag.as_deref() {
@@ -3051,7 +3038,7 @@ impl CdmApp {
                 column(
                     info_lines
                         .into_iter()
-                        .map(|line| text(line).size(10).color(theme::TEXT_DIM()).into())
+                        .map(|line| text(line).size(10).color(theme::text_dim()).into())
                         .collect::<Vec<Element<'_, Message>>>(),
                 )
                 .spacing(2)
@@ -3061,9 +3048,9 @@ impl CdmApp {
         .width(Length::FillPortion(3));
 
         let preview = column![
-            icon("\u{e24d}", 44.0).color(theme::TEXT_DIM()),
+            icon("\u{e24d}", 44.0).color(theme::text_dim()),
             text(size_text).size(13),
-            text(free_text).size(11).color(theme::TEXT_DIM()),
+            text(free_text).size(11).color(theme::text_dim()),
             button(text("Preview").size(11))
                 .padding([5, 12])
                 .style(theme::toolbar_btn_style(false)),
@@ -3073,7 +3060,7 @@ impl CdmApp {
         .width(Length::FillPortion(1));
 
         let error: Option<Element<'_, Message>> = d.error.as_ref().map(|err| {
-            container(text(format!("Error: {err}")).size(11).color(theme::ACCENT_RED()))
+            container(text(format!("Error: {err}")).size(11).color(theme::accent_red()))
                 .padding([4, 8])
                 .width(Length::Fill)
                 .style(theme::error_style)
@@ -3082,7 +3069,7 @@ impl CdmApp {
 
         let mut body = column![
             row![
-                icon("\u{f090}", 18.0).color(theme::ACCENT_BLUE()),
+                icon("\u{f090}", 18.0).color(theme::accent_blue()),
                 text("Download File Info").size(14),
             ]
             .spacing(8)
@@ -3132,17 +3119,17 @@ impl CdmApp {
         let card: Element<'_, Message> = container(
             column![
                 row![
-                    icon("\u{f090}", 22.0).color(theme::ACCENT_BLUE()),
+                    icon("\u{f090}", 22.0).color(theme::accent_blue()),
                     text("Central Download Manager").size(16),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("Versi 0.1.0").size(12).color(theme::TEXT_DIM()),
+                text("Versi 0.1.0").size(12).color(theme::text_dim()),
                 horizontal_rule(1),
                 text("Download manager ringan dengan multi-koneksi, resume, dan antrean.")
                     .size(12)
-                    .color(theme::TEXT_DIM()),
-                text("Rust + iced 0.13  \u{2022}  Tokio  \u{2022}  Reqwest").size(12).color(theme::TEXT_DIM()),
+                    .color(theme::text_dim()),
+                text("Rust + iced 0.13  \u{2022}  Tokio  \u{2022}  Reqwest").size(12).color(theme::text_dim()),
                 checkbox("Jalankan otomatis saat Windows menyala", self.autostart)
                     .on_toggle(Message::ToggleAutostart)
                     .size(14)
@@ -3175,10 +3162,10 @@ impl CdmApp {
     fn view_selection_bar(&self) -> Element<'_, Message> {
         container(
             row![
-                icon("\u{e835}", 15.0).color(theme::ACCENT_BLUE()),
+                icon("\u{e835}", 15.0).color(theme::accent_blue()),
                 text(format!("{} dipilih", self.multi_select.len()))
                     .size(12)
-                    .color(theme::ACCENT_BLUE()),
+                    .color(theme::accent_blue()),
                 button(text("Pause").size(12))
                     .padding([4, 10])
                     .style(theme::toolbar_btn_style(false))
@@ -3223,7 +3210,7 @@ impl CdmApp {
         }
         let body = column![
             row![
-                icon("\u{e14d}", 18.0).color(theme::ACCENT_BLUE()),
+                icon("\u{e14d}", 18.0).color(theme::accent_blue()),
                 text("URL dari clipboard").size(14),
             ]
             .spacing(8)
@@ -3235,7 +3222,7 @@ impl CdmApp {
                 checked_count
             ))
             .size(11)
-            .color(theme::TEXT_DIM()),
+            .color(theme::text_dim()),
             scrollable(container(list).padding([4, 6]))
                 .height(Length::Fixed(260.0))
                 .style(theme::scrollbar_style),
@@ -3274,10 +3261,10 @@ impl CdmApp {
         let Some(r) = self.rename.as_ref() else {
             return iced::widget::horizontal_space().into();
         };
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
+        let label = |s: &'static str| text(s).size(11).color(theme::text_dim());
         let body = column![
             row![
-                icon("\u{e24d}", 18.0).color(theme::ACCENT_BLUE()),
+                icon("\u{e24d}", 18.0).color(theme::accent_blue()),
                 text("Rename / Move").size(14),
             ]
             .spacing(8)
@@ -3341,7 +3328,7 @@ impl CdmApp {
             let mut b = button(
                 column![
                     icon(ic, 19.0).color(tint),
-                    text(label.to_string()).size(9).color(theme::TEXT_DIM()),
+                    text(label.to_string()).size(9).color(theme::text_dim()),
                 ]
                 .align_x(Alignment::Center)
                 .spacing(2)
@@ -3364,11 +3351,11 @@ impl CdmApp {
 
         // Warna ikon per grup ala referensi: teal (tambah), ungu (tools), pink (hapus), biru (antrean).
         let (c_add, c_tools, c_del, c_queue, c_gray) = (
-            theme::ICON_TEAL(),
-            theme::ICON_PURPLE(),
-            theme::ICON_PINK(),
-            theme::ICON_BLUE(),
-            theme::TEXT_DIM(),
+            theme::icon_teal(),
+            theme::icon_purple(),
+            theme::icon_pink(),
+            theme::icon_blue(),
+            theme::text_dim(),
         );
         let items = row![
             btn("\u{e145}", "Add URL", c_add, Some(Message::ToggleAddBar)),
@@ -3386,7 +3373,7 @@ impl CdmApp {
             btn("\u{e24d}", "Preview", c_tools, Some(Message::Preview)),
             container(
                 column![
-                    text("Speed Limit").size(9).color(theme::TEXT_DIM()),
+                    text("Speed Limit").size(9).color(theme::text_dim()),
                     pick_list(&SpeedLimitOption::ALL[..], Some(self.speed_limit), Message::SelectSpeedLimit)
                         .text_size(11)
                         .padding([3, 6])
@@ -3440,7 +3427,7 @@ impl CdmApp {
     fn view_add_torrent_bar(&self) -> Element<'_, Message> {
         container(
             row![
-                text("\u{e896}").size(16.0).color(theme::TEXT_DIM()),
+                text("\u{e896}").size(16.0).color(theme::text_dim()),
                 text_input("magnet:?xt=... atau URL .torrent", &self.torrent_input)
                     .on_input(Message::TorrentInputChanged)
                     .on_submit(Message::AddTorrent)
@@ -3463,7 +3450,7 @@ impl CdmApp {
         let mut col = column![
             container(
                 row![
-                    text("Categories").size(11).color(theme::TEXT_DIM()),
+                    text("Categories").size(11).color(theme::text_dim()),
                     iced::widget::horizontal_space(),
                     button(icon(if self.collapsed { "\u{e5cf}" } else { "\u{e5cd}" }, 12.0))
                         .padding([2, 4])
@@ -3486,7 +3473,7 @@ impl CdmApp {
             col = col.push(
                 button(
                     row![
-                        icon("\u{e5cf}", 14.0).color(theme::TEXT_DIM()),
+                        icon("\u{e5cf}", 14.0).color(theme::text_dim()),
                         icon(group_icon(StatusGroup::All), 14.0),
                         text(format!("All Downloads ({total})")).size(12.5),
                     ]
@@ -3520,7 +3507,7 @@ impl CdmApp {
             // Baris grup: klik area chevron = buka/tutup, klik label = pilih.
             col = col.push(
                 row![
-                    button(icon(chevron, 14.0).color(theme::TEXT_DIM()))
+                    button(icon(chevron, 14.0).color(theme::text_dim()))
                         .padding([4, 2])
                         .style(theme::toolbar_btn_style(false))
                         .on_press(Message::ToggleGroup(group)),
@@ -3558,7 +3545,7 @@ impl CdmApp {
                     button(
                         row![
                             iced::widget::horizontal_space().width(Length::Fixed(22.0)),
-                            icon(cat.icon(), 13.0).color(theme::TEXT_DIM()),
+                            icon(cat.icon(), 13.0).color(theme::text_dim()),
                             text(format!("{} ({})", cat.label(), count)).size(12),
                         ]
                         .spacing(5)
@@ -3615,7 +3602,7 @@ impl CdmApp {
 
         let funnel = |idx: usize| -> Element<'_, Message> {
             let active = self.filter_column == Some(idx);
-            button(icon("\u{e8b0}", 11.0).color(if active { theme::ACCENT_BLUE() } else { theme::TEXT_DIM() }))
+            button(icon("\u{e8b0}", 11.0).color(if active { theme::accent_blue() } else { theme::text_dim() }))
                 .padding([0, 2])
                 .style(theme::toolbar_btn_style(active))
                 .on_press(Message::FilterColumn(Some(idx)))
@@ -3632,7 +3619,7 @@ impl CdmApp {
             button(
                 text(format!("{label}{arrow}"))
                     .size(11)
-                    .color(if active { theme::TEXT() } else { theme::TEXT_DIM() }),
+                    .color(if active { theme::text() } else { theme::text_dim() }),
             )
             .padding([0, 0])
             .style(theme::toolbar_btn_style(false))
@@ -3654,7 +3641,7 @@ impl CdmApp {
             .width(Length::Fixed(1.0))
             .height(Length::Fixed(16.0))
             .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(theme::GRID_LINE())),
+                background: Some(iced::Background::Color(theme::grid_line())),
                 ..Default::default()
             });
 
@@ -3690,7 +3677,7 @@ impl CdmApp {
         let filter_bar: Option<Element<'_, Message>> = self.filter_column.map(|_| {
             container(
                 row![
-                    text("Filter:").size(11).color(theme::TEXT_DIM()),
+                    text("Filter:").size(11).color(theme::text_dim()),
                     text_input("kata kunci...", &self.filter_text)
                         .on_input(Message::FilterTextChanged)
                         .padding([4, 8])
@@ -3715,9 +3702,9 @@ impl CdmApp {
                 column![
                     text("Tidak ada file di kategori ini").size(16),
                     row![
-                        text("Klik").size(13).color(theme::TEXT_DIM()),
-                        icon("\u{e145}", 15.0).color(theme::TEXT_DIM()),
-                        text("Add URL di toolbar untuk menambah unduhan.").size(13).color(theme::TEXT_DIM()),
+                        text("Klik").size(13).color(theme::text_dim()),
+                        icon("\u{e145}", 15.0).color(theme::text_dim()),
+                        text("Add URL di toolbar untuk menambah unduhan.").size(13).color(theme::text_dim()),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
@@ -3775,7 +3762,7 @@ impl CdmApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_t: &Theme| container::Style {
-            background: Some(iced::Background::Color(theme::BG_ROW_ALT())),
+            background: Some(iced::Background::Color(theme::bg_row_alt())),
             ..Default::default()
         })
         .into()
@@ -3789,7 +3776,7 @@ impl CdmApp {
             text(if item.is_torrent { "Torrent" } else { "Web" }).size(10).color(iced::Color::WHITE)
         )
         .padding([2, 6])
-        .style(theme::badge_style(if item.is_torrent { theme::BADGE_TORRENT() } else { theme::BADGE_WEB() }))
+        .style(theme::badge_style(if item.is_torrent { theme::badge_torrent() } else { theme::badge_web() }))
         .into();
 
         let source_cell: Element<'_, Message> = container(source_badge)
@@ -3798,12 +3785,12 @@ impl CdmApp {
 
         // Status pill + progress bar inline
         let (status_str, status_color, status_ic) = match &task.status {
-            DownloadStatus::Queued => ("Queued", theme::TEXT_DIM(), "\u{e8b5}"),
-            DownloadStatus::Probing => ("Connecting", theme::ACCENT_BLUE(), "\u{e037}"),
-            DownloadStatus::Downloading => ("Downloading", theme::ACCENT_BLUE(), "\u{e037}"),
-            DownloadStatus::Paused => ("Paused", theme::ACCENT_AMBER(), "\u{e034}"),
-            DownloadStatus::Completed => ("Complete", theme::ACCENT_GREEN(), "\u{e86c}"),
-            DownloadStatus::Failed(_) => ("Failed", theme::ACCENT_RED(), "\u{e5cd}"),
+            DownloadStatus::Queued => ("Queued", theme::text_dim(), "\u{e8b5}"),
+            DownloadStatus::Probing => ("Connecting", theme::accent_blue(), "\u{e037}"),
+            DownloadStatus::Downloading => ("Downloading", theme::accent_blue(), "\u{e037}"),
+            DownloadStatus::Paused => ("Paused", theme::accent_amber(), "\u{e034}"),
+            DownloadStatus::Completed => ("Complete", theme::accent_green(), "\u{e86c}"),
+            DownloadStatus::Failed(_) => ("Failed", theme::accent_red(), "\u{e5cd}"),
         };
 
         let progress = match task.total_bytes {
@@ -3896,7 +3883,7 @@ impl CdmApp {
         };
 
         let queue_cell: Element<'_, Message> = match task.status {
-            DownloadStatus::Queued => text("1").size(12).color(theme::TEXT_DIM()).into(),
+            DownloadStatus::Queued => text("1").size(12).color(theme::text_dim()).into(),
             _ => text("").size(12).into(),
         };
 
@@ -3915,7 +3902,7 @@ impl CdmApp {
             .width(Length::Fixed(1.0))
             .height(Length::Fixed(20.0))
             .style(|_t: &Theme| container::Style {
-                background: Some(iced::Background::Color(theme::GRID_LINE())),
+                background: Some(iced::Background::Color(theme::grid_line())),
                 ..Default::default()
             });
 
@@ -3923,7 +3910,7 @@ impl CdmApp {
             source_cell,
             vline(),
             row![
-                icon(file_icon, 15.0).color(theme::TEXT_DIM()),
+                icon(file_icon, 15.0).color(theme::text_dim()),
                 text(truncate_text(&task.filename, 60)).size(13),
             ]
             .spacing(6)
@@ -3936,13 +3923,13 @@ impl CdmApp {
             vline(),
             status_cell,
             vline(),
-            text(eta).size(12).color(theme::TEXT_DIM()).width(Length::Fixed(COL_ETA)),
+            text(eta).size(12).color(theme::text_dim()).width(Length::Fixed(COL_ETA)),
             vline(),
             text(rate).size(12).width(Length::Fixed(COL_RATE)),
             vline(),
-            text(upload).size(12).color(theme::TEXT_DIM()).width(Length::Fixed(COL_UP)),
+            text(upload).size(12).color(theme::text_dim()).width(Length::Fixed(COL_UP)),
             vline(),
-            text(peers).size(12).color(theme::TEXT_DIM()).width(Length::Fixed(COL_PEERS)),
+            text(peers).size(12).color(theme::text_dim()).width(Length::Fixed(COL_PEERS)),
             vline(),
             actions,
         ]
@@ -4023,7 +4010,7 @@ impl CdmApp {
         let mut menu = column![].spacing(1).padding([6, 0]);
         for (label, act, enabled) in items {
             let mut b = button(
-                container(text(label).size(12).color(if enabled { theme::TEXT() } else { theme::TEXT_DIM() }))
+                container(text(label).size(12).color(if enabled { theme::text() } else { theme::text_dim() }))
                     .width(Length::Fill)
                     .padding([0, 2]),
             )
@@ -4059,12 +4046,12 @@ impl CdmApp {
 
         container(
             row![
-                text(format!("{total} download(s)")).size(12).color(theme::TEXT_DIM()),
+                text(format!("{total} download(s)")).size(12).color(theme::text_dim()),
                 if let Some(sel) = self.selected_task {
                     if let Some(it) = self.tasks.iter().find(|i| i.task.id == sel) {
                         text(format!("  \u{2022}  {}", truncate_text(&it.task.filename, 40)))
                             .size(11)
-                            .color(theme::ACCENT_BLUE())
+                            .color(theme::accent_blue())
                     } else {
                         text("").size(11)
                     }
@@ -4078,7 +4065,7 @@ impl CdmApp {
                         {
                             text(format!("  \u{2022}  {msg}"))
                                 .size(11)
-                                .color(theme::ACCENT_GREEN())
+                                .color(theme::accent_green())
                                 .into()
                         }
                         _ => text("").size(11).into(),
@@ -4089,9 +4076,9 @@ impl CdmApp {
                 if active > 0 {
                     text(format!("{active} aktif  \u{2022}  {}", format_speed(speed)))
                         .size(12)
-                        .color(theme::ACCENT_BLUE())
+                        .color(theme::accent_blue())
                 } else {
-                    text("Idle").size(12).color(theme::TEXT_DIM())
+                    text("Idle").size(12).color(theme::text_dim())
                 },
             ]
             .padding([5, 12])

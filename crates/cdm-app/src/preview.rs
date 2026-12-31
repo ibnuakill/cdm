@@ -30,26 +30,26 @@ impl PreviewState {
     pub fn view(&self) -> Element<'_, PreviewMessage> {
         let mut body = column![
             row![
-                text("\u{e24d}").size(18.0).color(theme::ACCENT_BLUE()),
+                text("\u{e24d}").size(18.0).color(theme::accent_blue()),
                 text(self.title.clone()).size(14),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             horizontal_rule(1),
-            text(self.subtitle.clone()).size(11).color(theme::TEXT_DIM()),
+            text(self.subtitle.clone()).size(11).color(theme::text_dim()),
         ]
         .spacing(8)
         .width(Length::Fill);
 
         if let Some(err) = &self.error {
-            body = body.push(text(err.clone()).size(12).color(theme::ACCENT_RED()));
+            body = body.push(text(err.clone()).size(12).color(theme::accent_red()));
         }
 
         if self.items.is_empty() {
             body = body.push(
                 text("Tidak ada detail untuk ditampilkan.")
                     .size(12)
-                    .color(theme::TEXT_DIM()),
+                    .color(theme::text_dim()),
             );
         } else {
             let mut list = column![].spacing(4).width(Length::Fill);
@@ -58,12 +58,12 @@ impl PreviewState {
                     row![
                         text(it.kind.clone())
                             .size(10)
-                            .color(theme::TEXT_DIM())
+                            .color(theme::text_dim())
                             .width(Length::Fixed(64.0)),
                         text(it.name.clone()).size(12).width(Length::Fill),
                         text(it.size.map(format_bytes).unwrap_or_else(|| "--".into()))
                             .size(12)
-                            .color(theme::TEXT_DIM())
+                            .color(theme::text_dim())
                             .width(Length::Fixed(90.0)),
                     ]
                     .spacing(8)

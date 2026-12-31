@@ -2,8 +2,46 @@
 
 use crate::theme;
 use iced::widget::{button, checkbox, column, container, horizontal_rule, row, text, text_input};
-use iced::widget::text::LineHeight;
 use iced::{Alignment, Element, Length};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyChoice {
+    #[default]
+    System,
+    Direct,
+    Manual,
+}
+
+impl ProxyChoice {
+    pub const ALL: [Self; 3] = [Self::System, Self::Direct, Self::Manual];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Use system settings",
+            Self::Direct => "No proxy",
+            Self::Manual => "Manual proxy",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Direct => "direct",
+            Self::Manual => "manual",
+        }
+    }
+    pub fn from_key(s: Option<&str>) -> Self {
+        match s.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+            "direct" => Self::Direct,
+            "manual" => Self::Manual,
+            _ => Self::System,
+        }
+    }
+}
+
+impl std::fmt::Display for ProxyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OptionsState {
@@ -13,6 +51,11 @@ pub struct OptionsState {
     pub torrent_port: String,
     pub confirm_delete: bool,
     pub clipboard_watch: bool,
+    pub proxy: ProxyChoice,
+    pub proxy_url: String,
+    pub proxy_bypass: String,
+    /// Info proxy sistem yang terbaca saat dialog dibuka ("Get System").
+    pub system_proxy_info: String,
     pub category_dirs: Vec<(String, String)>,
     /// (host, user_agent, referrer, connections)
     pub site_rules: Vec<(String, String, String, String)>,
@@ -27,6 +70,10 @@ impl Default for OptionsState {
             torrent_port: "0".into(),
             confirm_delete: true,
             clipboard_watch: true,
+            proxy: ProxyChoice::System,
+            proxy_url: String::new(),
+            proxy_bypass: String::new(),
+            system_proxy_info: String::new(),
             category_dirs: Vec::new(),
             site_rules: Vec::new(),
         }
@@ -35,13 +82,16 @@ impl Default for OptionsState {
 
 #[derive(Debug, Clone)]
 pub enum OptionsMessage {
-    Open,
     Close,
     MaxConcurrentChanged(String),
     SpeedLimitChanged(String),
     TorrentPortChanged(String),
     ConfirmDeleteToggled(bool),
     ClipboardWatched(bool),
+    ProxyChanged(ProxyChoice),
+    ProxyUrlChanged(String),
+    ProxyBypassChanged(String),
+    ProxyGetSystem,
     CategoryDirChanged(String, String),
     SiteRuleChanged(usize, usize, String),
     SiteRuleAdd,
@@ -51,11 +101,11 @@ pub enum OptionsMessage {
 
 impl OptionsState {
     pub fn view(&self) -> Element<'_, OptionsMessage> {
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
+        let label = |s: &'static str| text(s).size(11).color(theme::text_dim());
 
         let mut body = column![
             row![
-                text("\u{f013}").size(18.0).color(theme::ACCENT_BLUE()),
+                text("\u{f013}").size(18.0).color(theme::accent_blue()),
                 text("Options").size(14),
             ]
             .spacing(8)
@@ -89,9 +139,55 @@ impl OptionsState {
                 .size(14)
                 .text_size(12)
             .style(theme::checkbox_style),
+            horizontal_rule(1),
+            label("Proxy"),
+            row![
+                iced::widget::pick_list(
+                    &ProxyChoice::ALL[..],
+                    Some(self.proxy),
+                    OptionsMessage::ProxyChanged,
+                )
+                .text_size(12)
+                .padding([4, 8])
+                .width(Length::Fill)
+                .style(theme::pick_list_style)
+                .menu_style(theme::menu_style),
+                button(text("Get System").size(11))
+                    .padding([5, 10])
+                    .on_press(OptionsMessage::ProxyGetSystem),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         ]
         .spacing(8)
         .width(Length::Fill);
+
+        if !self.system_proxy_info.is_empty() {
+            body = body.push(
+                text(format!("Proxy sistem: {}", self.system_proxy_info))
+                    .size(11)
+                    .color(theme::text_dim()),
+            );
+        }
+
+        if self.proxy == ProxyChoice::Manual {
+            body = body.push(label("Proxy URL (mis. http://127.0.0.1:8080, socks5://host:1080)"));
+            body = body.push(
+                text_input("http://host:port", &self.proxy_url)
+                    .on_input(OptionsMessage::ProxyUrlChanged)
+                    .padding([6, 8])
+                    .size(12)
+                    .style(theme::text_input_style),
+            );
+            body = body.push(label("Bypass (host dipisah koma/titik-koma, mis. localhost,*.local)"));
+            body = body.push(
+                text_input("localhost,127.0.0.1", &self.proxy_bypass)
+                    .on_input(OptionsMessage::ProxyBypassChanged)
+                    .padding([6, 8])
+                    .size(12)
+                    .style(theme::text_input_style),
+            );
+        }
 
         if !self.category_dirs.is_empty() {
             body = body.push(horizontal_rule(1));
@@ -193,12 +289,3 @@ impl OptionsState {
     }
 }
 
-/// Baris teks seragam untuk dialog.
-pub fn info_row(label: &'static str, value: String) -> Element<'static, OptionsMessage> {
-    row![
-        text(label).size(11).color(theme::TEXT_DIM()).width(Length::Fixed(110.0)),
-        text(value).size(12).line_height(LineHeight::Relative(1.2)),
-    ]
-    .spacing(8)
-    .into()
-}

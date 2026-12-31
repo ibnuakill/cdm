@@ -51,14 +51,14 @@ pub enum SchedulerMessage {
 
 impl SchedulerState {
     pub fn view(&self) -> Element<'_, SchedulerMessage> {
-        let label = |s: &'static str| text(s).size(11).color(theme::TEXT_DIM());
+        let label = |s: &'static str| text(s).size(11).color(theme::text_dim());
 
         let mut list = column![].spacing(4).width(Length::Fill);
         if self.schedules.is_empty() {
             list = list.push(
                 text("Belum ada jadwal. Tambahkan di bawah.")
                     .size(12)
-                    .color(theme::TEXT_DIM()),
+                    .color(theme::text_dim()),
             );
         }
         for s in &self.schedules {
@@ -70,7 +70,7 @@ impl SchedulerState {
                         .width(Length::Fill),
                     text(format!("{}  {}", s.action, status))
                         .size(11)
-                        .color(if s.enabled { theme::ACCENT_GREEN() } else { theme::TEXT_DIM() })
+                        .color(if s.enabled { theme::accent_green() } else { theme::text_dim() })
                         .width(Length::Fixed(120.0)),
                     button(text(if s.enabled { "Matikan" } else { "Nyalakan" }).size(11))
                         .padding([3, 8])
@@ -87,7 +87,7 @@ impl SchedulerState {
 
         let body = column![
             row![
-                text("\u{e8b5}").size(18.0).color(theme::ACCENT_BLUE()),
+                text("\u{e8b5}").size(18.0).color(theme::accent_blue()),
                 text("Scheduler").size(14),
             ]
             .spacing(8)
@@ -156,9 +156,3 @@ pub fn time_matches(hhmm: &str, now_hhmm: &str) -> bool {
     !a.is_empty() && a == now_hhmm
 }
 
-/// Format detik ke "HH:MM".
-pub fn fmt_hhmm(secs_since_midnight: u64) -> String {
-    let h = (secs_since_midnight / 3600) % 24;
-    let m = (secs_since_midnight % 3600) / 60;
-    format!("{h:02}:{m:02}")
-}
