@@ -39,7 +39,6 @@ pub enum TorrentEvent {
 
 struct TorrentEntry {
     handle: Arc<librqbit::ManagedTorrent>,
-    id: Uuid,
 }
 
 pub struct TorrentManager {
@@ -105,7 +104,6 @@ impl TorrentManager {
             task_id,
             TorrentEntry {
                 handle: handle.clone(),
-                id: task_id,
             },
         );
         let _ = self.event_tx.send(TorrentEvent::Added {

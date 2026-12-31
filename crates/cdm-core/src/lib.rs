@@ -5,6 +5,7 @@ pub mod error;
 pub mod hls;
 pub mod model;
 pub mod probe;
+pub mod proxy;
 pub mod store;
 pub mod torrent;
 pub mod youtube;

@@ -51,6 +51,19 @@ pub struct AppConfig {
     /// Aturan khusus per-host (User-Agent, Referer, jumlah koneksi).
     #[serde(default)]
     pub site_rules: std::collections::HashMap<String, SiteRule>,
+    /// Mode proxy: "system" (default), "direct", atau "manual".
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
+    /// URL proxy untuk mode manual (mis. "http://127.0.0.1:8080").
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Daftar bypass untuk mode manual (dipisah koma/titik-koma).
+    #[serde(default)]
+    pub proxy_bypass: Option<String>,
+    /// ID ekstensi tambahan (mis. ID dari Edge Add-ons) yang boleh memakai
+    /// native messaging host selain ID utama dari `key` manifest.
+    #[serde(default)]
+    pub extension_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]

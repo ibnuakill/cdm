@@ -246,7 +246,7 @@ fn host_limiter_for(
 }
 
 pub struct DownloadManager {
-    client: Client,
+    client: std::sync::RwLock<Client>,
     event_tx: broadcast::Sender<DownloadEvent>,
     cancel_senders: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
     queue_semaphore: Arc<Semaphore>,
@@ -265,14 +265,9 @@ impl DownloadManager {
     pub fn new(config: EngineConfig) -> Self {
         let (event_tx, _) = broadcast::channel(256);
         let permits = config.max_concurrent_downloads.max(1);
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .user_agent(concat!("CDM/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_base_client();
         Self {
-            client,
+            client: std::sync::RwLock::new(client),
             event_tx,
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
             queue_semaphore: Arc::new(Semaphore::new(permits)),
@@ -284,6 +279,18 @@ impl DownloadManager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<DownloadEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Client HTTP dibangun ulang setelah mode proxy berubah (Options → Proxy).
+    pub fn rebuild_client(&self) {
+        let fresh = build_base_client();
+        if let Ok(mut g) = self.client.write() {
+            *g = fresh;
+        }
+    }
+
+    fn client(&self) -> Client {
+        self.client.read().map(|g| g.clone()).unwrap_or_else(|_| build_base_client())
     }
 
     pub fn set_speed_limit(&self, limit_bps: Option<u64>) {
@@ -313,7 +320,7 @@ impl DownloadManager {
             apply_site_rule(&mut task, &rules);
         }
 
-        let client = self.client.clone();
+        let client = self.client();
         let event_tx = self.event_tx.clone();
         let cancel_senders = Arc::clone(&self.cancel_senders);
         let semaphore = Arc::clone(&self.queue_semaphore);
@@ -375,6 +382,18 @@ impl DownloadManager {
     }
 }
 
+/// Client dasar engine (UA CDM) dengan proxy aktif.
+fn build_base_client() -> Client {
+    crate::proxy::apply(
+        Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .user_agent(concat!("CDM/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
+    .unwrap_or_else(|_| Client::new())
+}
+
 /// Client per-task: UA yang berhasil di probe + Referer halaman asal.
 pub(crate) fn build_task_client(user_agent: &str, referrer: Option<&str>) -> Client {
     use reqwest::header::{HeaderMap, HeaderValue, REFERER};
@@ -391,7 +410,9 @@ pub(crate) fn build_task_client(user_agent: &str, referrer: Option<&str>) -> Cli
     if !default_headers.is_empty() {
         builder = builder.default_headers(default_headers);
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+    crate::proxy::apply(builder)
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 fn validator_differs(old: Option<&str>, new: Option<&str>) -> bool {
